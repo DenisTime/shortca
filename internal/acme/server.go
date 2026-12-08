@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,13 +26,21 @@ import (
 
 // Options configure the server.
 type Options struct {
-	BaseURL          string        // externally visible scheme://host[:port], no trailing slash
-	Lifetime         time.Duration // default certificate lifetime (default 24h)
-	MaxLifetime      time.Duration // longest notAfter a client may request (default 7 days)
-	HTTP01Address    string        // test clusters: dial this host:port for every HTTP-01 check
-	MaxPendingOrders int           // per account (default 300); more is rateLimited
-	Now              func() time.Time
-	Logger           *slog.Logger
+	BaseURL       string        // externally visible scheme://host[:port], no trailing slash
+	Lifetime      time.Duration // default certificate lifetime (default 24h)
+	MaxLifetime   time.Duration // longest validity a client may request (default 7 days)
+	HTTP01Address string        // test clusters: dial this host:port for every HTTP-01 check
+	Now           func() time.Time
+	Logger        *slog.Logger
+
+	// Limits on state. Registration is open to anyone who can reach the
+	// CA, so per-account limits alone would not bound anything. Past a
+	// limit, requests get rateLimited (429) with Retry-After.
+	MaxOrdersPerAccount int // orders of any status until they expire (default 300)
+	MaxTotalOrders      int // default 10,000
+	MaxTotalAuthzs      int // default 50,000
+	MaxAccounts         int // default 10,000
+	MaxValidations      int // HTTP-01 checks in flight at once (default 64)
 }
 
 // Server handles ACME requests.
@@ -44,6 +53,9 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	sem    chan struct{} // bounds concurrent validations
+
+	validateTimeout time.Duration
 }
 
 // New wires a server to a CA and a store.
@@ -57,25 +69,35 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if o.MaxPendingOrders == 0 {
-		o.MaxPendingOrders = 300
+	for _, l := range []struct {
+		v   *int
+		def int
+	}{{&o.MaxOrdersPerAccount, 300}, {&o.MaxTotalOrders, 10_000}, {&o.MaxTotalAuthzs, 50_000},
+		{&o.MaxAccounts, 10_000}, {&o.MaxValidations, 64}} {
+		if *l.v <= 0 {
+			*l.v = l.def
+		}
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	o.BaseURL = strings.TrimSuffix(o.BaseURL, "/")
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{ca: c, st: st, o: o, mux: http.NewServeMux(), nonces: newNonces(), ctx: ctx, cancel: cancel}
+	s := &Server{ca: c, st: st, o: o, mux: http.NewServeMux(), nonces: newNonces(), ctx: ctx, cancel: cancel,
+		sem: make(chan struct{}, o.MaxValidations), validateTimeout: http01Timeout}
 	s.routes()
+	st.Sweep(o.Now()) // state that expired while the CA was down
 	s.wg.Add(1)
 	go s.sweep()
 	s.resume()
 	return s
 }
 
-// resume restarts the validations that were in flight when the previous
-// process stopped. The key authorization is rebuilt from the account's
-// stored key and the challenge token.
+// resume finishes the work the previous process was doing when it died:
+// validations in flight, and issuances between "processing" and "valid".
+// A client polling that order or challenge sees it complete as if nothing
+// had happened; a client given a 404 instead (cert-manager, for one) would
+// count a failed issuance and back off for an hour.
 func (s *Server) resume() {
 	for _, z := range s.st.Processing() {
 		acct, ok := s.st.AccountByID(z.AccountID)
@@ -102,6 +124,16 @@ func (s *Server) resume() {
 			}(z.ID, c.ID, z.Identifier, c.Token)
 		}
 	}
+	for _, o := range s.st.ProcessingOrders() {
+		s.o.Logger.Info("resuming issuance", "names", o.Identifiers)
+		s.wg.Add(1)
+		go func(id string) {
+			defer s.wg.Done()
+			if p := s.issue(id); p != nil {
+				s.o.Logger.Error("resumed issuance failed", "order", id, "err", p)
+			}
+		}(o.ID)
+	}
 }
 
 // Close stops background work (validations, sweeping) and waits for it.
@@ -119,7 +151,14 @@ func (s *Server) sweep() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			s.st.Sweep(s.o.Now())
+			now := s.o.Now()
+			s.st.Sweep(now)
+			s.nonces.purge()
+			if rotated, err := s.ca.Rotate(now); err != nil {
+				s.o.Logger.Error("intermediate rotation", "err", err)
+			} else if rotated {
+				s.o.Logger.Info("rotated the intermediate", "not_after", s.ca.Intermediate().NotAfter)
+			}
 		}
 	}
 }
@@ -141,9 +180,13 @@ const (
 
 func (s *Server) url(path string) string { return s.o.BaseURL + path }
 
-// ServeHTTP adds the headers every ACME response carries, then routes.
+// ServeHTTP adds the headers ACME responses carry, then routes. A nonce
+// is minted only for POST responses and newNonce (RFC 8555 §6.5): minting
+// one for every GET would let anyone fill the nonce set for free.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Replay-Nonce", s.nonces.issue())
+	if r.Method == http.MethodPost || r.URL.Path == pathNewNonce {
+		w.Header().Set("Replay-Nonce", s.nonces.issue())
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Link", fmt.Sprintf("<%s>;rel=\"index\"", s.url(pathDirectory)))
 	s.mux.ServeHTTP(w, r)
@@ -183,9 +226,10 @@ func (s *Server) directory(w http.ResponseWriter, r *http.Request) {
 // --- problems (RFC 8555 §6.7, RFC 7807) ---
 
 type problem struct {
-	Type   string `json:"type"`
-	Detail string `json:"detail"`
-	Status int    `json:"status"`
+	Type       string   `json:"type"`
+	Detail     string   `json:"detail"`
+	Status     int      `json:"status"`
+	Algorithms []string `json:"algorithms,omitempty"` // badSignatureAlgorithm (RFC 8555 §6.2)
 }
 
 func (p *problem) Error() string { return p.Type + ": " + p.Detail }
@@ -211,6 +255,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 type nonces struct {
 	mu   sync.Mutex
 	live map[string]time.Time
+	max  int
 }
 
 const (
@@ -218,7 +263,7 @@ const (
 	nonceMax = 100_000
 )
 
-func newNonces() *nonces { return &nonces{live: map[string]time.Time{}} }
+func newNonces() *nonces { return &nonces{live: map[string]time.Time{}, max: nonceMax} }
 
 func (n *nonces) issue() string {
 	b := make([]byte, 16)
@@ -228,16 +273,32 @@ func (n *nonces) issue() string {
 	v := base64.RawURLEncoding.EncodeToString(b)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.live) >= nonceMax {
-		cut := time.Now().Add(-nonceTTL)
-		for k, t := range n.live {
-			if t.Before(cut) || len(n.live) >= nonceMax {
-				delete(n.live, k)
+	if len(n.live) >= n.max {
+		// Full of unexpired nonces: drop a tenth (map order is arbitrary),
+		// so the cost is amortised instead of a full scan per request. A
+		// client whose nonce was dropped gets badNonce and retries.
+		drop := max(1, n.max/10)
+		for k := range n.live {
+			delete(n.live, k)
+			if drop--; drop == 0 {
+				break
 			}
 		}
 	}
 	n.live[v] = time.Now()
 	return v
+}
+
+// purge drops expired nonces; the server calls it every minute.
+func (n *nonces) purge() {
+	cut := time.Now().Add(-nonceTTL)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for k, t := range n.live {
+		if t.Before(cut) {
+			delete(n.live, k)
+		}
+	}
 }
 
 // consume reports whether v was issued, unexpired and unused, and uses it up.
@@ -327,8 +388,10 @@ func (s *Server) authenticate(r *http.Request, rule keyRule, next func(*request)
 		req.account, req.key = &acct, key
 	}
 	if err := jws.Verify(req.key); err != nil {
-		if strings.Contains(err.Error(), "alg") {
-			return newProblem(http.StatusBadRequest, "badSignatureAlgorithm", "%v", err)
+		if errors.Is(err, jose.ErrAlgorithm) {
+			p := newProblem(http.StatusBadRequest, "badSignatureAlgorithm", "%v", err)
+			p.Algorithms = jose.Algorithms
+			return p
 		}
 		return newProblem(http.StatusUnauthorized, "unauthorized", "%v", err)
 	}

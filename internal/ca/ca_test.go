@@ -11,6 +11,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"os"
@@ -149,5 +151,85 @@ func TestCertIDAndWindow(t *testing.T) {
 	}
 	if want := leaf.NotBefore.Add(20 * time.Hour); !start.Equal(want) {
 		t.Errorf("window start %v, want 2/3 of the lifetime %v", start, want)
+	}
+}
+
+// Final review, Important 3 (CSR side): the key policy bounds RSA too, and
+// it runs before the CSR's self-signature is checked.
+func TestCheckKeyRSABounds(t *testing.T) {
+	n := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 4999), big.NewInt(1)) // 5000 bits
+	if err := checkKey(&rsa.PublicKey{N: n, E: 65537}); err == nil {
+		t.Error("a 5000-bit RSA key must be rejected")
+	}
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	if err := checkKey(&rsa.PublicKey{N: k.N, E: 3}); err == nil {
+		t.Error("e=3 must be rejected")
+	}
+	if err := checkKey(&k.PublicKey); err != nil {
+		t.Error(err)
+	}
+}
+
+// Final review minor: the intermediate is rotated (from the root) once a
+// third of its life is left, and the previous one is kept for verifying
+// the certificates it issued.
+func TestIntermediateRotation(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	c, err := Load(dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := c.Intermediate()
+	if rotated, err := c.Rotate(now.Add(365 * 24 * time.Hour)); err != nil || rotated {
+		t.Fatalf("one year in: rotated=%v err=%v, want no rotation", rotated, err)
+	}
+	later := old.NotAfter.Add(-300 * 24 * time.Hour)
+	if rotated, err := c.Rotate(later); err != nil || !rotated {
+		t.Fatalf("300 days before expiry: rotated=%v err=%v", rotated, err)
+	}
+	if c.Intermediate().Equal(old) || !c.Intermediate().NotAfter.After(old.NotAfter) {
+		t.Fatal("a new, longer-lived intermediate must be in use")
+	}
+	if err := c.Intermediate().CheckSignatureFrom(c.Roots()[0]); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(dir, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c2.Intermediate().Equal(c.Intermediate()) || len(c2.Issuers()) != 2 || !c2.Issuers()[1].Equal(old) {
+		t.Fatal("the rotation must persist, with the previous intermediate kept")
+	}
+}
+
+// A crash in the middle of promoting a rotated intermediate (here: the new
+// key written, the certificate not yet) is finished by the next Load.
+func TestRotationCrashIsFinishedOnLoad(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	c, err := Load(dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := c.Intermediate()
+	rootKey, _ := readKey(filepath.Join(dir, "root.key"))
+	key, der, err := newIntermediate(c.Roots()[0], rootKey, now, now.AddDate(3, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	_ = writeFile(filepath.Join(dir, "intermediate-next.pem"), append(pemCert(der), keyPEM...), 0o600)
+	_ = writeFile(filepath.Join(dir, "intermediate.key"), keyPEM, 0o600) // the crash point
+	c2, err := Load(dir, now)
+	if err != nil {
+		t.Fatalf("Load after an interrupted rotation: %v", err)
+	}
+	if c2.Intermediate().Equal(old) || len(c2.Issuers()) != 2 || !c2.Issuers()[1].Equal(old) {
+		t.Fatal("the staged intermediate must be in use, the old one kept as previous")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "intermediate-next.pem")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the staged file must be gone")
 	}
 }

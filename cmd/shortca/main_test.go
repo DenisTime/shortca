@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DenisTime/shortca/internal/ca"
+
 	xacme "golang.org/x/crypto/acme"
 )
 
@@ -132,5 +134,30 @@ func TestUsage(t *testing.T) {
 		if code := run(context.Background(), args, io.Discard, io.Discard); code != 1 {
 			t.Errorf("%v: exit %d, want 1", args, code)
 		}
+	}
+}
+
+// Final review, Critical 2: the server's own TLS certificate is renewed
+// before it expires, without a restart.
+func TestServerCertRotates(t *testing.T) {
+	c, err := ca.Load(t.TempDir(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	r := &certRotator{ca: c, names: []string{"localhost"}, now: func() time.Time { return now }}
+	first, err := r.GetCertificate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, _ := r.GetCertificate(nil)
+	if again != first {
+		t.Fatal("a fresh certificate must be reused")
+	}
+	leaf, _ := x509.ParseCertificate(first.Certificate[0])
+	now = leaf.NotBefore.Add(leaf.NotAfter.Sub(leaf.NotBefore) * 3 / 4)
+	next, err := r.GetCertificate(nil)
+	if err != nil || next == first {
+		t.Fatalf("at 3/4 of its lifetime the server certificate must be renewed: %v", err)
 	}
 }

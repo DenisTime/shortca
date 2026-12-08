@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net"
@@ -37,10 +38,8 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 	if pr := decode(req, &p); pr != nil {
 		return pr
 	}
-	for _, c := range p.Contact {
-		if !strings.HasPrefix(c, "mailto:") {
-			return newProblem(http.StatusBadRequest, "unsupportedContact", "only mailto: contacts are supported, got %q", c)
-		}
+	if pr := checkContacts(p.Contact); pr != nil {
+		return pr
 	}
 	tp, err := jose.Thumbprint(req.key)
 	if err != nil {
@@ -55,6 +54,9 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 		writeJSON(w, http.StatusOK, s.accountJSON(a))
 		return nil
 	}
+	if _, ok := s.st.AccountByThumbprint(tp); !ok && s.st.Counts().Accounts >= s.o.MaxAccounts {
+		return rateLimited(w, "the CA has reached its limit of %d accounts", s.o.MaxAccounts)
+	}
 	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, s.o.Now())
 	if err != nil {
 		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
@@ -66,6 +68,20 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 	}
 	writeJSON(w, status, s.accountJSON(a))
 	return nil
+}
+
+func checkContacts(contacts []string) *problem {
+	for _, c := range contacts {
+		if !strings.HasPrefix(c, "mailto:") {
+			return newProblem(http.StatusBadRequest, "unsupportedContact", "only mailto: contacts are supported, got %q", c)
+		}
+	}
+	return nil
+}
+
+func rateLimited(w http.ResponseWriter, format string, args ...any) *problem {
+	w.Header().Set("Retry-After", "60")
+	return newProblem(http.StatusTooManyRequests, "rateLimited", format, args...)
 }
 
 func (s *Server) account(w http.ResponseWriter, r *http.Request, req *request) *problem {
@@ -82,6 +98,9 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request, req *request) *
 		}
 		if p.Status != "" && p.Status != store.StatusDeactivated {
 			return newProblem(http.StatusBadRequest, "malformed", "status may only be set to deactivated")
+		}
+		if pr := checkContacts(p.Contact); pr != nil {
+			return pr
 		}
 		if err := s.st.UpdateAccount(req.account.ID, func(a *store.Account) {
 			if p.Contact != nil {
@@ -100,6 +119,9 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request, req *request) *
 }
 
 func (s *Server) accountOrders(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if pr := postAsGet(req); pr != nil {
+		return pr
+	}
 	if r.PathValue("id") != req.account.ID {
 		return newProblem(http.StatusUnauthorized, "unauthorized", "this is not your account")
 	}
@@ -144,10 +166,6 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	if pr := decode(req, &p); pr != nil {
 		return pr
 	}
-	if s.st.PendingOrders(req.account.ID) >= s.o.MaxPendingOrders {
-		w.Header().Set("Retry-After", "60")
-		return newProblem(http.StatusTooManyRequests, "rateLimited", "too many pending orders for this account (limit %d); finish or let them expire", s.o.MaxPendingOrders)
-	}
 	if len(p.Identifiers) == 0 || len(p.Identifiers) > 100 {
 		return newProblem(http.StatusBadRequest, "malformed", "an order needs 1 to 100 identifiers")
 	}
@@ -167,11 +185,14 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	}
 	names = ca.NormalizeNames(names)
 	now := s.o.Now()
-	if !p.NotAfter.IsZero() && (p.NotAfter.Before(now) || p.NotAfter.After(now.Add(s.o.MaxLifetime))) {
-		return newProblem(http.StatusBadRequest, "malformed", "notAfter must be within %v from now", s.o.MaxLifetime)
+	if pr := s.checkValidity(now, p.NotBefore, p.NotAfter); pr != nil {
+		return pr
 	}
-	if !p.NotBefore.IsZero() && (p.NotBefore.Before(now.Add(-time.Hour)) || p.NotBefore.After(now.Add(s.o.MaxLifetime))) {
-		return newProblem(http.StatusBadRequest, "malformed", "unsupported notBefore")
+	if s.st.OrdersOf(req.account.ID) >= s.o.MaxOrdersPerAccount {
+		return rateLimited(w, "this account has %d orders, the limit; they expire %v after creation", s.o.MaxOrdersPerAccount, pendingTTL)
+	}
+	if c := s.st.Counts(); c.Orders >= s.o.MaxTotalOrders || c.Authzs+len(names) > s.o.MaxTotalAuthzs {
+		return rateLimited(w, "the CA has too many orders in flight; try again later")
 	}
 	expires := now.Add(pendingTTL)
 	var authzIDs []string
@@ -195,6 +216,42 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	return nil
 }
 
+// checkValidity bounds the requested validity period (RFC 8555 §7.4):
+// whichever of notBefore / notAfter the client sets, the certificate may
+// not be valid for longer than MaxLifetime, nor end later than
+// MaxLifetime from now, nor start more than an hour ago.
+func (s *Server) checkValidity(now, nb, na time.Time) *problem {
+	if nb.IsZero() {
+		nb = now
+	}
+	if na.IsZero() {
+		na = nb.Add(s.o.Lifetime)
+	}
+	switch {
+	case nb.Before(now.Add(-time.Hour)):
+		return newProblem(http.StatusBadRequest, "malformed", "notBefore may be at most an hour in the past")
+	case !na.After(nb):
+		return newProblem(http.StatusBadRequest, "malformed", "notAfter must be after notBefore")
+	case !na.After(now):
+		return newProblem(http.StatusBadRequest, "malformed", "notAfter is in the past")
+	case na.Sub(nb) > s.o.MaxLifetime:
+		return newProblem(http.StatusBadRequest, "malformed", "the validity period may be at most %v", s.o.MaxLifetime)
+	case na.After(now.Add(s.o.MaxLifetime)):
+		return newProblem(http.StatusBadRequest, "malformed", "the certificate must expire within %v from now", s.o.MaxLifetime)
+	}
+	return nil
+}
+
+// liveAuthz returns an authorization unless it is missing or expired.
+// Expiry is enforced on every use, not only when the sweeper runs.
+func (s *Server) liveAuthz(id string) (store.Authz, bool) {
+	z, ok := s.st.Authz(id)
+	if !ok || s.o.Now().After(z.Expires) {
+		return store.Authz{}, false
+	}
+	return z, true
+}
+
 // refreshOrder moves a pending order to ready or invalid from its
 // authorizations' states. Statuses only move forward, so reading the
 // authorizations first and then updating is safe.
@@ -205,12 +262,14 @@ func (s *Server) refreshOrder(id string) (store.Order, bool) {
 	}
 	all, invalid := true, ""
 	for _, zid := range o.AuthzIDs {
-		z, ok := s.st.Authz(zid)
+		z, ok := s.liveAuthz(zid)
 		switch {
 		case !ok:
 			all, invalid = false, "an authorization expired"
 		case z.Status == store.StatusInvalid:
 			all, invalid = false, "authorization for "+z.Identifier+" failed"
+		case z.Status == store.StatusDeactivated:
+			all, invalid = false, "authorization for "+z.Identifier+" was deactivated"
 		case z.Status != store.StatusValid:
 			all = false
 		}
@@ -262,7 +321,7 @@ func (s *Server) orderJSON(o store.Order) map[string]any {
 
 func (s *Server) ownOrder(id string, req *request) (store.Order, *problem) {
 	o, ok := s.refreshOrder(id)
-	if !ok || o.AccountID != req.account.ID {
+	if !ok || o.AccountID != req.account.ID || s.o.Now().After(o.Expires) {
 		return o, newProblem(http.StatusNotFound, "malformed", "no such order")
 	}
 	return o, nil
@@ -294,12 +353,33 @@ func (s *Server) challengeJSON(c store.Challenge) map[string]any {
 }
 
 func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *problem {
-	if len(req.jws.Payload) > 0 {
-		return newProblem(http.StatusBadRequest, "malformed", "authorization deactivation is not supported")
-	}
-	z, ok := s.st.Authz(r.PathValue("id"))
+	z, ok := s.liveAuthz(r.PathValue("id"))
 	if !ok || z.AccountID != req.account.ID {
 		return newProblem(http.StatusNotFound, "malformed", "no such authorization")
+	}
+	if len(req.jws.Payload) > 0 { // RFC 8555 §7.5.2: deactivation
+		var p struct {
+			Status string `json:"status"`
+		}
+		if pr := decode(req, &p); pr != nil {
+			return pr
+		}
+		if p.Status != store.StatusDeactivated {
+			return newProblem(http.StatusBadRequest, "malformed", "status may only be set to deactivated")
+		}
+		if err := s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
+			if a.Status != store.StatusPending && a.Status != store.StatusValid {
+				return newProblem(http.StatusForbidden, "unauthorized", "an authorization that is %s cannot be deactivated", a.Status)
+			}
+			a.Status = store.StatusDeactivated
+			return nil
+		}); err != nil {
+			if pp, ok := err.(*problem); ok {
+				return pp
+			}
+			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		}
+		z, _ = s.st.Authz(z.ID)
 	}
 	chals := []map[string]any{}
 	for _, c := range z.Challenges {
@@ -315,11 +395,15 @@ func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *pr
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request) *problem {
 	id := r.PathValue("id")
 	z, ok := s.st.AuthzForChallenge(id)
-	if !ok || z.AccountID != req.account.ID {
+	if !ok || z.AccountID != req.account.ID || s.o.Now().After(z.Expires) {
 		return newProblem(http.StatusNotFound, "malformed", "no such challenge")
 	}
 	start := false
-	if len(req.jws.Payload) > 0 { // "{}" asks the server to validate; empty is POST-as-GET
+	if len(req.jws.Payload) > 0 { // a JSON object ("{}") asks the server to validate; empty is POST-as-GET
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(req.jws.Payload, &obj); err != nil || obj == nil {
+			return newProblem(http.StatusBadRequest, "malformed", "a challenge response must be a JSON object, such as {}")
+		}
 		_ = s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
 			for i := range a.Challenges {
 				if a.Challenges[i].ID == id && a.Challenges[i].Status == store.StatusPending && a.Status == store.StatusPending {
@@ -354,6 +438,12 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 }
 
 func (s *Server) validate(authzID, challID, domain, token, keyAuth string) {
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-s.ctx.Done():
+		return // stopping: the challenge stays "processing" and is resumed
+	}
 	err := s.http01(s.ctx, domain, token, keyAuth)
 	if s.ctx.Err() != nil {
 		// The server is stopping: this is not a failed validation. Leave
@@ -376,7 +466,11 @@ func (s *Server) validate(authzID, challID, domain, token, keyAuth string) {
 		}
 		return nil
 	})
-	s.o.Logger.Info("http-01", "domain", domain, "ok", err == nil, "err", err)
+	var cause error
+	if ve, ok := err.(*validationError); ok {
+		cause = ve.cause
+	}
+	s.o.Logger.Info("http-01", "domain", domain, "ok", err == nil, "err", err, "cause", cause)
 }
 
 // --- finalization, download, revocation ---
@@ -392,27 +486,58 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 	if pr != nil {
 		return pr
 	}
+	if o.Status != store.StatusReady {
+		return newProblem(http.StatusForbidden, "orderNotReady", "order is %s, not ready", o.Status)
+	}
+	der, err := base64.RawURLEncoding.DecodeString(p.CSR)
+	if err != nil {
+		return newProblem(http.StatusBadRequest, "badCSR", "csr is not base64url: %v", err)
+	}
+	if _, err := ca.CheckCSR(der, o.Identifiers); err != nil {
+		return newProblem(http.StatusBadRequest, "badCSR", "%v", err)
+	}
+	// The CSR is persisted with the move to "processing" (atomically, and
+	// only from "ready": two racing finalizes cannot both win). If the CA
+	// dies before the order is "valid", the next start finishes it.
 	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
 		if o.Status != store.StatusReady {
 			return newProblem(http.StatusForbidden, "orderNotReady", "order is %s, not ready", o.Status)
 		}
-		o.Status = store.StatusProcessing
+		o.Status, o.CSR = store.StatusProcessing, der
 		return nil
 	}); err != nil {
 		if pp, ok := err.(*problem); ok {
 			return pp
 		}
-		return newProblem(http.StatusNotFound, "malformed", "%v", err)
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
+	if pr := s.issue(o.ID); pr != nil {
+		return pr
+	}
+	o, _ = s.st.Order(o.ID)
+	w.Header().Set("Location", s.url(pathOrder+o.ID))
+	writeJSON(w, http.StatusOK, s.orderJSON(o))
+	return nil
+}
+
+// issue signs the certificate of an order in "processing" and makes the
+// order valid. It is idempotent enough for a resume: a crash after the
+// certificate is stored but before the order is valid issues a second
+// certificate for the same key and names, which is harmless.
+func (s *Server) issue(orderID string) *problem {
+	o, ok := s.st.Order(orderID)
+	if !ok || o.Status != store.StatusProcessing {
+		return newProblem(http.StatusNotFound, "malformed", "no order to issue")
 	}
 	back := func() {
-		_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error { o.Status = store.StatusReady; return nil })
+		_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error {
+			if o.Status == store.StatusProcessing {
+				o.Status, o.CSR = store.StatusReady, nil
+			}
+			return nil
+		})
 	}
-	der, err := base64.RawURLEncoding.DecodeString(p.CSR)
-	if err != nil {
-		back()
-		return newProblem(http.StatusBadRequest, "badCSR", "csr is not base64url: %v", err)
-	}
-	csr, err := ca.CheckCSR(der, o.Identifiers)
+	csr, err := ca.CheckCSR(o.CSR, o.Identifiers)
 	if err != nil {
 		back()
 		return newProblem(http.StatusBadRequest, "badCSR", "%v", err)
@@ -429,6 +554,9 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 	if !o.NotAfter.IsZero() {
 		notAfter = o.NotAfter
 	}
+	if notAfter.Sub(notBefore) > s.o.MaxLifetime { // newOrder checked; this is the backstop
+		notAfter = notBefore.Add(s.o.MaxLifetime)
+	}
 	chain, err := s.ca.Issue(csr, o.Identifiers, notBefore, notAfter)
 	if err != nil {
 		back()
@@ -440,18 +568,18 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 	for _, c := range chain {
 		_ = pem.Encode(&pemChain, &pem.Block{Type: "CERTIFICATE", Bytes: c})
 	}
-	if err := s.st.PutCert(serial, req.account.ID, pemChain.Bytes()); err != nil {
+	if err := s.st.PutCert(serial, o.AccountID, pemChain.Bytes()); err != nil {
 		back()
 		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
 	}
-	_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error {
-		o.Status, o.CertSerial = store.StatusValid, serial
+	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
+		o.Status, o.CertSerial, o.CSR = store.StatusValid, serial, nil
 		return nil
-	})
+	}); err != nil {
+		// Left in "processing" with its CSR: the next start finishes it.
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
 	s.o.Logger.Info("issued", "names", o.Identifiers, "serial", serial, "not_after", leaf.NotAfter)
-	o, _ = s.st.Order(o.ID)
-	w.Header().Set("Location", s.url(pathOrder+o.ID))
-	writeJSON(w, http.StatusOK, s.orderJSON(o))
 	return nil
 }
 
@@ -459,12 +587,12 @@ func (s *Server) cert(w http.ResponseWriter, r *http.Request, req *request) *pro
 	if pr := postAsGet(req); pr != nil {
 		return pr
 	}
-	chain, owner, ok := s.st.Cert(r.PathValue("serial"))
-	if !ok || owner != req.account.ID {
+	rec, ok := s.st.Cert(r.PathValue("serial"))
+	if !ok || rec.Account != req.account.ID {
 		return newProblem(http.StatusNotFound, "malformed", "no such certificate")
 	}
 	w.Header().Set("Content-Type", "application/pem-certificate-chain")
-	_, _ = w.Write(chain)
+	_, _ = w.Write(rec.PEM)
 	return nil
 }
 
@@ -481,19 +609,19 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 		return newProblem(http.StatusBadRequest, "malformed", "certificate is not base64url")
 	}
 	leaf, err := x509.ParseCertificate(der)
-	if err != nil || leaf.CheckSignatureFrom(s.ca.Intermediate()) != nil {
+	if err != nil || !s.issuedHere(leaf) {
 		return newProblem(http.StatusNotFound, "malformed", "not a certificate issued by this CA")
 	}
 	if p.Reason != nil && (*p.Reason < 0 || *p.Reason > 10 || *p.Reason == 7) {
 		return newProblem(http.StatusBadRequest, "badRevocationReason", "reason %d", *p.Reason)
 	}
 	serial := leaf.SerialNumber.Text(16)
-	_, owner, ok := s.st.Cert(serial)
+	rec, ok := s.st.Cert(serial)
 	if !ok {
 		return newProblem(http.StatusNotFound, "malformed", "unknown certificate")
 	}
 	switch {
-	case req.account != nil && req.account.ID != owner:
+	case req.account != nil && req.account.ID != rec.Account:
 		return newProblem(http.StatusForbidden, "unauthorized", "the account did not order this certificate")
 	case req.account == nil:
 		spki, err := x509.MarshalPKIXPublicKey(req.key)
@@ -512,6 +640,17 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 	return nil
 }
 
+// issuedHere reports whether the current or the previous intermediate
+// signed c.
+func (s *Server) issuedHere(c *x509.Certificate) bool {
+	for _, i := range s.ca.Issuers() {
+		if c.CheckSignatureFrom(i) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // --- ACME Renewal Information (RFC 9773) ---
 
 func (s *Server) renewalInfo(w http.ResponseWriter, r *http.Request) {
@@ -522,12 +661,16 @@ func (s *Server) renewalInfo(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, newProblem(http.StatusBadRequest, "malformed", "certificate ID must be base64url(AKI).base64url(serial)"))
 		return
 	}
-	if !bytes.Equal(akiRaw, s.ca.Intermediate().SubjectKeyId) {
+	known := false
+	for _, i := range s.ca.Issuers() {
+		known = known || bytes.Equal(akiRaw, i.SubjectKeyId)
+	}
+	if !known {
 		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "not issued by this CA"))
 		return
 	}
-	pemChain, _, found := s.st.Cert(new(big.Int).SetBytes(serialRaw).Text(16))
-	block, _ := pem.Decode(pemChain)
+	rec, found := s.st.Cert(new(big.Int).SetBytes(serialRaw).Text(16))
+	block, _ := pem.Decode(rec.PEM)
 	if !found || block == nil {
 		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "unknown certificate"))
 		return
@@ -539,6 +682,11 @@ func (s *Server) renewalInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	start, end := ca.Window(leaf)
 	retry := min(6*time.Hour, max(time.Second, leaf.NotAfter.Sub(leaf.NotBefore)/12))
+	if rec.Revoked {
+		// A window entirely in the past means "renew now" (RFC 9773 §4.2).
+		end = s.o.Now().Add(-time.Second)
+		start = end.Add(-time.Minute)
+	}
 	w.Header().Set("Retry-After", strconvSeconds(retry))
 	writeJSON(w, http.StatusOK, map[string]any{"suggestedWindow": map[string]string{
 		"start": start.UTC().Format(time.RFC3339), "end": end.UTC().Format(time.RFC3339)}})

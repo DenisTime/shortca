@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -115,8 +116,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	cert, err := serverCert(c, names)
-	if err != nil {
+	rot := &certRotator{ca: c, names: names, now: time.Now}
+	if _, err := rot.GetCertificate(nil); err != nil { // fail at start, not at the first handshake
 		return fail(err)
 	}
 	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
@@ -127,8 +128,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok\n") })
 	mux.Handle("/", srv)
 	hs := &http.Server{
-		Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Addr: *listen, Handler: mux,
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		TLSConfig: &tls.Config{GetCertificate: rot.GetCertificate, MinVersion: tls.VersionTLS12},
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServeTLS("", "") }()
@@ -147,25 +149,56 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// serverCert issues the server's own TLS certificate from its CA, so
-// clients trust exactly one root. It is re-issued at every start.
-func serverCert(c *ca.CA, names []string) (tls.Certificate, error) {
+// certRotator serves the server's own TLS certificate, issued from its CA
+// (so clients trust exactly one root) and renewed at 2/3 of its lifetime
+// without a restart. A certificate issued once at start would take every
+// ACME client down with it on the day it expired, crash or no crash.
+type certRotator struct {
+	ca    *ca.CA
+	names []string
+	now   func() time.Time
+
+	mu   sync.Mutex
+	cur  *tls.Certificate
+	renw time.Time
+}
+
+const serverCertLifetime = 7 * 24 * time.Hour
+
+func (r *certRotator) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	if r.cur != nil && now.Before(r.renw) {
+		return r.cur, nil
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return tls.Certificate{}, err
+		return r.fallback(err)
 	}
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: names}, key)
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: r.names}, key)
 	if err != nil {
-		return tls.Certificate{}, err
+		return r.fallback(err)
 	}
-	csr, err := ca.CheckCSR(der, names)
+	csr, err := ca.CheckCSR(der, r.names)
 	if err != nil {
-		return tls.Certificate{}, err
+		return r.fallback(err)
 	}
-	now := time.Now()
-	chain, err := c.Issue(csr, ca.NormalizeNames(names), now.Add(-time.Minute), now.Add(90*24*time.Hour))
+	notBefore := now.Add(-time.Minute)
+	chain, err := r.ca.Issue(csr, ca.NormalizeNames(r.names), notBefore, notBefore.Add(serverCertLifetime))
 	if err != nil {
-		return tls.Certificate{}, err
+		return r.fallback(err)
 	}
-	return tls.Certificate{Certificate: chain, PrivateKey: key}, nil
+	r.cur = &tls.Certificate{Certificate: chain, PrivateKey: key}
+	r.renw = notBefore.Add(serverCertLifetime * 2 / 3)
+	return r.cur, nil
+}
+
+// fallback keeps serving the current certificate if a renewal fails (it
+// is still valid for a third of its lifetime); it only fails with none.
+func (r *certRotator) fallback(err error) (*tls.Certificate, error) {
+	if r.cur != nil {
+		return r.cur, nil
+	}
+	return nil, err
 }

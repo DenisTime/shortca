@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shortca behind cert-manager in a kind cluster, with chaos:
 #   hack/kind-demo.sh up       cluster + Contour + cert-manager + shortca + a Certificate
-#   hack/kind-demo.sh chaos    delete the shortca pod every minute for CHAOS_MINUTES (default 6)
+#   hack/kind-demo.sh chaos    SIGKILL the shortca process every minute for CHAOS_MINUTES (default 6)
 #                              while asserting the certificate never expires and keeps renewing
 #   hack/kind-demo.sh down
 # kubectl runs inside the kind node (docker exec), so the demo works even where
@@ -13,6 +13,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$ROOT/.demo
 CERT_MANAGER=${CERT_MANAGER:-v1.21.3}
 CHAOS_MINUTES=${CHAOS_MINUTES:-6}
+CONTOUR=${CONTOUR:-v1.33.8}
 
 k() { docker exec -i "$NODE" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -27,8 +28,8 @@ up() {
   docker build -q -t shortca:dev "$ROOT" >/dev/null
   kind load docker-image shortca:dev --name "$CLUSTER" >/dev/null
 
-  log "installing Contour and cert-manager $CERT_MANAGER"
-  curl -fsSL https://projectcontour.io/quickstart/contour.yaml | k apply -f - >/dev/null
+  log "installing Contour $CONTOUR and cert-manager $CERT_MANAGER"
+  curl -fsSL "https://projectcontour.io/quickstart/$CONTOUR/contour.yaml" | k apply -f - >/dev/null
   curl -fsSL "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER/cert-manager.yaml" | k apply -f - >/dev/null
   k -n projectcontour rollout status deploy/contour --timeout=300s >/dev/null
   k -n projectcontour rollout status ds/envoy --timeout=300s >/dev/null
@@ -68,7 +69,7 @@ chaos() {
   rev0=$(k -n demo get certificate app -o jsonpath='{.status.revision}')
   start=$(date +%s)
   end=$((start + CHAOS_MINUTES * 60))
-  log "chaos for $CHAOS_MINUTES minutes: the shortca pod is deleted every 60s"
+  log "chaos for $CHAOS_MINUTES minutes: the shortca process is SIGKILLed every 60s"
   while [ "$(date +%s)" -lt "$end" ]; do
     now=$(date +%s)
     notafter=$(k -n demo get certificate app -o jsonpath='{.status.notAfter}')
@@ -77,10 +78,16 @@ chaos() {
       log "EXPIRED: the certificate's notAfter $notafter is in the past"
     fi
     if [ "$now" -ge "$next_kill" ]; then
-      k -n shortca delete pod -l app=shortca --wait=false >/dev/null
-      kills=$((kills + 1))
+      # A crash, not a shutdown: SIGKILL, so nothing in flight gets to finish
+      # (deleting the pod would send SIGTERM and let shortca stop gracefully).
+      # Then delete the dead pod, so the replacement starts at once instead of
+      # waiting out kubelet's growing restart backoff.
+      if docker exec "$NODE" pkill -9 -f '^/shortca serve'; then
+        k -n shortca delete pod -l app=shortca --wait=false >/dev/null
+        kills=$((kills + 1))
+        log "killed shortca (#$kills); certificate revision $(k -n demo get certificate app -o jsonpath='{.status.revision}'), notAfter $notafter"
+      fi
       next_kill=$((now + 60))
-      log "killed shortca (#$kills); certificate revision $(k -n demo get certificate app -o jsonpath='{.status.revision}'), notAfter $notafter"
     fi
     sleep 5
   done

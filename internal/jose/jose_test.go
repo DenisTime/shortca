@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -202,5 +203,54 @@ func TestKeyAuthorization(t *testing.T) {
 	}
 	if !strings.Contains(got, ".") {
 		t.Fatal("format")
+	}
+}
+
+// Final review, Important 3: an RSA JWK is bounded (2048..4096 bits,
+// e = 65537), so a huge modulus cannot pin the CPU before authentication.
+// The modulus need not be a real key: ParseJWK must refuse it on size.
+func TestRSAJWKBounds(t *testing.T) {
+	jwk := func(n *big.Int, e int) []byte {
+		b, _ := json.Marshal(map[string]string{"kty": "RSA", "n": b64.EncodeToString(n.Bytes()), "e": b64.EncodeToString(big.NewInt(int64(e)).Bytes())})
+		return b
+	}
+	big5k := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 4999), big.NewInt(1)) // 5000 bits
+	if _, err := ParseJWK(jwk(big5k, 65537)); err == nil {
+		t.Error("a 5000-bit RSA modulus must be rejected")
+	}
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	if _, err := ParseJWK(jwk(k.N, 3)); err == nil {
+		t.Error("e=3 must be rejected (only 65537)")
+	}
+	if _, err := ParseJWK(jwk(k.N, 65537)); err != nil {
+		t.Errorf("a 2048-bit key with e=65537: %v", err)
+	}
+}
+
+// Final review minors: RFC 7515 strictness.
+func TestJWSStrictness(t *testing.T) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	good := sign(t, "ES256", k, map[string]any{"nonce": "n", "url": "u", "kid": "k"}, []byte(`{}`))
+	if _, err := ParseJWS(good); err != nil {
+		t.Fatal(err)
+	}
+	crit := sign(t, "ES256", k, map[string]any{"nonce": "n", "url": "u", "kid": "k", "crit": []string{"b64"}, "b64": false}, []byte(`{}`))
+	if _, err := ParseJWS(crit); err == nil {
+		t.Error("a crit header naming an extension we do not implement must be rejected (RFC 7515 §4.1.11)")
+	}
+	if _, err := ParseJWS(append(append([]byte{}, good...), []byte(` {"x":1}`)...)); err == nil {
+		t.Error("trailing data after the JWS must be rejected")
+	}
+	if _, err := ParseJWS([]byte(strings.Replace(string(good), `"protected"`, `"Protected"`, 1))); err == nil {
+		t.Error("member names are case-sensitive")
+	}
+	upperURL := sign(t, "ES256", k, map[string]any{"nonce": "n", "URL": "u", "kid": "k"}, []byte(`{}`))
+	if s, err := ParseJWS(upperURL); err == nil && s.Header.URL != "" {
+		t.Error(`header "URL" must not be read as "url"`)
+	}
+	other, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	s, _ := ParseJWS(good)
+	if err := s.Verify(&other.PublicKey); !errors.Is(err, ErrAlgorithm) {
+		t.Errorf("an alg/key mismatch must be ErrAlgorithm, got %v", err)
 	}
 }

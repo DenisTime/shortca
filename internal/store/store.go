@@ -1,5 +1,6 @@
-// Package store keeps shortca's state, all of it persisted: accounts and
-// issued certificates, and also orders, authorizations and challenges. A
+// Package store keeps shortca's state, all of it persisted, one file per
+// object: accounts and issued certificates, and also orders,
+// authorizations and challenges. A
 // CA restart must not lose an order in flight: cert-manager treats a 404
 // on an order as a failed issuance and backs off for an hour, longer than
 // a short-lived certificate has left. (An earlier design kept orders in
@@ -53,6 +54,9 @@ type Order struct {
 	AuthzIDs    []string
 	CertSerial  string
 	Error       string
+	// CSR is stored with the move to "processing", so an issuance a crash
+	// interrupted can be finished at the next start.
+	CSR []byte `json:",omitempty"`
 }
 
 // Authz is an ACME authorization for one identifier.
@@ -86,27 +90,28 @@ type Store struct {
 	challenges map[string]string // challenge ID -> authz ID
 }
 
-// Open loads the persisted state in dir, creating dir if needed.
+// Open loads the persisted state in dir, creating dir if needed. Every
+// object is its own file (accounts/, orders/, authz/, certs/), so a change
+// costs one small write however much state there is.
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "certs"), 0o700); err != nil {
 		return nil, err
 	}
+	if err := removeTemps(filepath.Join(dir, "certs")); err != nil {
+		return nil, err
+	}
 	s := &Store{dir: dir, accounts: map[string]*Account{}, byThumb: map[string]string{},
 		orders: map[string]*Order{}, authzs: map[string]*Authz{}, challenges: map[string]string{}}
-	b, err := os.ReadFile(filepath.Join(dir, "accounts.json"))
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	if err := loadDir(filepath.Join(dir, "accounts"), func(b []byte) error {
+		var a Account
+		if err := json.Unmarshal(b, &a); err != nil {
+			return err
+		}
+		s.accounts[a.ID] = &a
+		s.byThumb[a.Thumbprint] = a.ID
+		return nil
+	}); err != nil {
 		return nil, err
-	default:
-		var list []*Account
-		if err := json.Unmarshal(b, &list); err != nil {
-			return nil, fmt.Errorf("accounts.json is corrupt: %w", err)
-		}
-		for _, a := range list {
-			s.accounts[a.ID] = a
-			s.byThumb[a.Thumbprint] = a.ID
-		}
 	}
 	if err := loadDir(filepath.Join(dir, "orders"), func(b []byte) error {
 		var o Order
@@ -134,9 +139,13 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
-// loadDir feeds every *.json file in dir to f.
+// loadDir feeds every *.json file in dir to f, after removing temp files
+// a crash left behind.
 func loadDir(dir string, f func([]byte) error) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := removeTemps(dir); err != nil {
 		return err
 	}
 	es, err := os.ReadDir(dir)
@@ -158,8 +167,29 @@ func loadDir(dir string, f func([]byte) error) error {
 	return nil
 }
 
-// Each order and authorization is its own file, so a mutation costs one
-// small write however many are pending.
+func removeTemps(dir string) error {
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) saveAccountLocked(a *Account) error {
+	b, err := json.Marshal(a) // not MarshalIndent: it would reformat the stored JWK
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.dir, "accounts", a.ID+".json"), b)
+}
+
 func (s *Store) saveOrderLocked(o *Order) error {
 	b, err := json.Marshal(o)
 	if err != nil {
@@ -194,17 +224,16 @@ func (s *Store) CreateAccount(thumbprint string, jwk json.RawMessage, contact []
 		return *s.accounts[id], true, nil
 	}
 	a := &Account{ID: NewID(), Thumbprint: thumbprint, JWK: jwk, Contact: contact, Status: StatusValid, CreatedAt: now}
-	s.accounts[a.ID] = a
-	s.byThumb[thumbprint] = a.ID
-	if err := s.saveAccountsLocked(); err != nil {
-		delete(s.accounts, a.ID)
-		delete(s.byThumb, thumbprint)
+	if err := s.saveAccountLocked(a); err != nil {
 		return Account{}, false, err
 	}
+	s.accounts[a.ID] = a
+	s.byThumb[thumbprint] = a.ID
 	return *a, false, nil
 }
 
-// UpdateAccount changes an account and persists it.
+// UpdateAccount changes an account and persists it. The change is made
+// on a copy, so a failed save leaves the account as it was.
 func (s *Store) UpdateAccount(id string, f func(*Account)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -212,20 +241,14 @@ func (s *Store) UpdateAccount(id string, f func(*Account)) error {
 	if !ok {
 		return errors.New("no such account")
 	}
-	f(a)
-	return s.saveAccountsLocked()
-}
-
-func (s *Store) saveAccountsLocked() error {
-	list := make([]*Account, 0, len(s.accounts))
-	for _, a := range s.accounts {
-		list = append(list, a)
-	}
-	b, err := json.Marshal(list) // not MarshalIndent: it would reformat the stored JWKs
-	if err != nil {
+	c := *a
+	c.Contact = append([]string(nil), a.Contact...)
+	f(&c)
+	if err := s.saveAccountLocked(&c); err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.dir, "accounts.json"), b)
+	s.accounts[id] = &c
+	return nil
 }
 
 // AccountByID looks an account up by its ID.
@@ -255,25 +278,57 @@ func (s *Store) NewOrder(o Order) (Order, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o.ID = NewID()
-	s.orders[o.ID] = &o
 	if err := s.saveOrderLocked(&o); err != nil {
-		delete(s.orders, o.ID)
 		return Order{}, err
 	}
-	return o, nil
+	s.orders[o.ID] = &o
+	return copyOrder(&o), nil
 }
 
-// PendingOrders counts an account's orders that are not finished yet.
-func (s *Store) PendingOrders(accountID string) int {
+// OrdersOf counts an account's orders, whatever their status: an invalid
+// or valid order uses memory and disk until it expires just the same.
+func (s *Store) OrdersOf(accountID string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for _, o := range s.orders {
-		if o.AccountID == accountID && (o.Status == StatusPending || o.Status == StatusReady || o.Status == StatusProcessing) {
+		if o.AccountID == accountID {
 			n++
 		}
 	}
 	return n
+}
+
+// Counts is the size of the state, for global limits.
+type Counts struct{ Accounts, Orders, Authzs int }
+
+// Counts reports how many accounts, orders and authorizations exist.
+func (s *Store) Counts() Counts {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Counts{Accounts: len(s.accounts), Orders: len(s.orders), Authzs: len(s.authzs)}
+}
+
+// ProcessingOrders returns the orders caught between "processing" and
+// "valid": after a restart their issuance must be finished.
+func (s *Store) ProcessingOrders() []Order {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Order
+	for _, o := range s.orders {
+		if o.Status == StatusProcessing {
+			out = append(out, copyOrder(o))
+		}
+	}
+	return out
+}
+
+func copyOrder(o *Order) Order {
+	c := *o
+	c.Identifiers = append([]string(nil), o.Identifiers...)
+	c.AuthzIDs = append([]string(nil), o.AuthzIDs...)
+	c.CSR = append([]byte(nil), o.CSR...)
+	return c
 }
 
 // Order returns a copy of an order.
@@ -284,10 +339,7 @@ func (s *Store) Order(id string) (Order, bool) {
 	if !ok {
 		return Order{}, false
 	}
-	c := *o
-	c.Identifiers = append([]string(nil), o.Identifiers...)
-	c.AuthzIDs = append([]string(nil), o.AuthzIDs...)
-	return c, true
+	return copyOrder(o), true
 }
 
 // OrdersByAccount lists the (in-memory) order IDs of an account.
@@ -303,7 +355,8 @@ func (s *Store) OrdersByAccount(accountID string) []string {
 	return out
 }
 
-// UpdateOrder changes an order atomically.
+// UpdateOrder changes an order atomically. The change is made on a copy,
+// so a failed save leaves the order as it was.
 func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,10 +364,15 @@ func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	if !ok {
 		return errors.New("no such order")
 	}
-	if err := f(o); err != nil {
+	c := copyOrder(o)
+	if err := f(&c); err != nil {
 		return err
 	}
-	return s.saveOrderLocked(o)
+	if err := s.saveOrderLocked(&c); err != nil {
+		return err
+	}
+	s.orders[id] = &c
+	return nil
 }
 
 // NewAuthz stores an authorization, assigning IDs to it and its challenges.
@@ -325,12 +383,14 @@ func (s *Store) NewAuthz(z Authz) (Authz, error) {
 	z.Challenges = append([]Challenge(nil), z.Challenges...)
 	for i := range z.Challenges {
 		z.Challenges[i].ID = NewID()
-		s.challenges[z.Challenges[i].ID] = z.ID
 	}
-	s.authzs[z.ID] = &z
 	if err := s.saveAuthzLocked(&z); err != nil {
 		return Authz{}, err
 	}
+	for _, c := range z.Challenges {
+		s.challenges[c.ID] = z.ID
+	}
+	s.authzs[z.ID] = &z
 	return s.copyAuthz(&z), nil
 }
 
@@ -383,7 +443,8 @@ func (s *Store) AuthzForChallenge(challengeID string) (Authz, bool) {
 	return s.copyAuthz(z), true
 }
 
-// UpdateAuthz changes an authorization atomically.
+// UpdateAuthz changes an authorization atomically, on a copy (see
+// UpdateOrder).
 func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -391,10 +452,15 @@ func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 	if !ok {
 		return errors.New("no such authorization")
 	}
-	if err := f(z); err != nil {
+	c := s.copyAuthz(z)
+	if err := f(&c); err != nil {
 		return err
 	}
-	return s.saveAuthzLocked(z)
+	if err := s.saveAuthzLocked(&c); err != nil {
+		return err
+	}
+	s.authzs[id] = &c
+	return nil
 }
 
 // Sweep drops expired orders and authorizations.
@@ -438,20 +504,27 @@ func (s *Store) PutCert(serial, accountID string, pemChain []byte) error {
 	return writeAtomic(filepath.Join(s.dir, "certs", serial+".json"), b)
 }
 
-// Cert returns a persisted certificate chain and the account that ordered it.
-func (s *Store) Cert(serial string) (pemChain []byte, accountID string, ok bool) {
+// CertRecord is an issued certificate as stored.
+type CertRecord struct {
+	PEM     []byte // the chain
+	Account string // who ordered it
+	Revoked bool
+}
+
+// Cert returns a persisted certificate.
+func (s *Store) Cert(serial string) (CertRecord, bool) {
 	if !serialRE.MatchString(serial) {
-		return nil, "", false
+		return CertRecord{}, false
 	}
 	b, err := os.ReadFile(filepath.Join(s.dir, "certs", serial+".json"))
 	if err != nil {
-		return nil, "", false
+		return CertRecord{}, false
 	}
 	var f certFile
 	if json.Unmarshal(b, &f) != nil {
-		return nil, "", false
+		return CertRecord{}, false
 	}
-	return f.PEM, f.Account, true
+	return CertRecord{PEM: f.PEM, Account: f.Account, Revoked: f.Revoked}, true
 }
 
 // MarkRevoked records a revocation; already reports a previous one.
@@ -497,5 +570,17 @@ func writeAtomic(path string, b []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path)) // without it a power loss can undo the rename
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

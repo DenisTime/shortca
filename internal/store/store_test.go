@@ -81,11 +81,12 @@ func TestCertificatesPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2, _ := Open(dir)
-	pem, acct, ok := s2.Cert("0abc")
+	rec, ok := s2.Cert("0abc")
+	pem, acct := rec.PEM, rec.Account
 	if !ok || acct != "acct-1" || string(pem) != "PEM CHAIN" {
 		t.Fatalf("cert after reopen: %q %q %v", pem, acct, ok)
 	}
-	if _, _, ok := s2.Cert("../../etc/passwd"); ok {
+	if _, ok := s2.Cert("../../etc/passwd"); ok {
 		t.Fatal("serials must be validated before touching the filesystem")
 	}
 }
@@ -169,8 +170,8 @@ func TestPendingStateIsOneFilePerObject(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "pending.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("no whole-state snapshot file may be written")
 	}
-	if got := s.PendingOrders("a"); got != 50 {
-		t.Fatalf("PendingOrders = %d, want 50", got)
+	if got := s.OrdersOf("a"); got != 50 {
+		t.Fatalf("OrdersOf = %d, want 50", got)
 	}
 	s.Sweep(now.Add(2 * time.Hour))
 	if n := countFiles(t, filepath.Join(dir, "orders")); n != 0 {
@@ -192,4 +193,57 @@ func countFiles(t *testing.T, dir string) int {
 		}
 	}
 	return n
+}
+
+// Automated security review: the per-account cap counts every unexpired
+// order (an invalid one still uses disk), and totals are available for
+// global caps; accounts are one file each.
+func TestCountsAndAccountFiles(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	o, _ := s.NewOrder(Order{AccountID: "a", Status: StatusPending, Expires: now.Add(time.Hour)})
+	_ = s.UpdateOrder(o.ID, func(o *Order) error { o.Status = StatusInvalid; return nil })
+	if got := s.OrdersOf("a"); got != 1 {
+		t.Fatalf("OrdersOf counts invalid orders too: got %d", got)
+	}
+	_, _ = s.NewAuthz(Authz{AccountID: "a", Expires: now.Add(time.Hour)})
+	for range 3 {
+		if _, _, err := s.CreateAccount(NewID(), nil, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := s.Counts(); c.Orders != 1 || c.Authzs != 1 || c.Accounts != 3 {
+		t.Fatalf("counts = %+v", c)
+	}
+	if n := countFiles(t, filepath.Join(dir, "accounts")); n != 3 {
+		t.Fatalf("%d account files, want one per account", n)
+	}
+	s2, _ := Open(dir)
+	if s2.Counts().Accounts != 3 {
+		t.Fatal("accounts must reload from their files")
+	}
+}
+
+// Final review minors: a failed save leaves memory unchanged; temp files
+// from a crash are cleaned up at open.
+func TestFailedSaveDoesNotChangeMemoryAndTempCleanup(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	o, _ := s.NewOrder(Order{AccountID: "a", Status: StatusPending, Expires: now.Add(time.Hour)})
+	_ = os.Chmod(filepath.Join(dir, "orders"), 0o500)
+	err := s.UpdateOrder(o.ID, func(o *Order) error { o.Status = StatusReady; return nil })
+	_ = os.Chmod(filepath.Join(dir, "orders"), 0o700)
+	if err == nil {
+		t.Skip("the directory is writable anyway (running as root?)")
+	}
+	if got, _ := s.Order(o.ID); got.Status != StatusPending {
+		t.Fatalf("after a failed save the order is %q in memory, want pending", got.Status)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "orders", ".tmp-123"), []byte("x"), 0o600)
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "orders", ".tmp-123")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a leftover temp file must be removed at open")
+	}
 }

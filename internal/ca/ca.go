@@ -4,6 +4,7 @@
 package ca
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -21,17 +22,23 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-// CA is a loaded root and intermediate.
+// CA is a loaded root and intermediate. The intermediate is rotated (see
+// Rotate), so it is read under a lock.
 type CA struct {
+	dir      string
 	root     *x509.Certificate
+	mu       sync.RWMutex
 	inter    *x509.Certificate
 	interKey crypto.Signer
+	prev     *x509.Certificate // the intermediate before the last rotation, if any
 }
 
-// Load opens the CA in dir, creating it on first use.
+// Load opens the CA in dir, creating it on first use, finishing a rotation
+// a crash interrupted, and rotating the intermediate if it is due.
 func Load(dir string, now time.Time) (*CA, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -41,6 +48,9 @@ func Load(dir string, now time.Time) (*CA, error) {
 		if err := create(dir, now); err != nil {
 			return nil, err
 		}
+	}
+	if err := promote(dir); err != nil {
+		return nil, fmt.Errorf("finishing an intermediate rotation: %w", err)
 	}
 	root, err := readCert(rootPath)
 	if err != nil {
@@ -57,7 +67,119 @@ func Load(dir string, now time.Time) (*CA, error) {
 	if err := inter.CheckSignatureFrom(root); err != nil {
 		return nil, fmt.Errorf("intermediate is not signed by the root: %w", err)
 	}
-	return &CA{root: root, inter: inter, interKey: key}, nil
+	if !samePublicKey(inter.PublicKey, key.Public()) {
+		return nil, errors.New("intermediate.key does not match intermediate.pem")
+	}
+	c := &CA{dir: dir, root: root, inter: inter, interKey: key}
+	if p, err := readCert(filepath.Join(dir, "intermediate-prev.pem")); err == nil {
+		c.prev = p
+	}
+	if _, err := c.Rotate(now); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func samePublicKey(a, b any) bool {
+	x, ok := a.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && x.Equal(b)
+}
+
+// Rotate replaces the intermediate once a third of its life is left, so
+// issuance never runs into its expiry (notAfter is clamped to it). The new
+// one is signed with the root key; the previous one is kept, because the
+// certificates it issued are still valid and may be revoked or queried
+// through ARI. It reports whether it rotated.
+func (c *CA) Rotate(now time.Time) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	life := c.inter.NotAfter.Sub(c.inter.NotBefore)
+	if now.Before(c.inter.NotBefore.Add(life * 2 / 3)) {
+		return false, nil
+	}
+	rootKey, err := readKey(filepath.Join(c.dir, "root.key"))
+	if err != nil {
+		return false, fmt.Errorf("rotating the intermediate needs the root key: %w", err)
+	}
+	notAfter := now.AddDate(3, 0, 0)
+	if notAfter.After(c.root.NotAfter) {
+		notAfter = c.root.NotAfter
+	}
+	if !notAfter.After(c.inter.NotAfter) {
+		return false, fmt.Errorf("the root expires %v: a new intermediate would not outlive the current one", c.root.NotAfter)
+	}
+	key, der, err := newIntermediate(c.root, rootKey, now.Add(-time.Hour), notAfter)
+	if err != nil {
+		return false, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return false, err
+	}
+	staged := append(pemCert(der), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})...)
+	if err := writeFile(filepath.Join(c.dir, "intermediate-next.pem"), staged, 0o600); err != nil {
+		return false, err
+	}
+	if err := promote(c.dir); err != nil {
+		return false, err
+	}
+	inter, _ := x509.ParseCertificate(der)
+	c.prev, c.inter, c.interKey = c.inter, inter, key
+	return true, nil
+}
+
+// promote installs a staged intermediate (intermediate-next.pem: cert and
+// key in one atomically written file). Every step is idempotent, so a
+// crash anywhere is finished by the next Load.
+func promote(dir string) error {
+	next := filepath.Join(dir, "intermediate-next.pem")
+	b, err := os.ReadFile(next)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	certBlock, rest := pem.Decode(b)
+	keyBlock, _ := pem.Decode(rest)
+	if certBlock == nil || keyBlock == nil {
+		return errors.New("intermediate-next.pem is corrupt")
+	}
+	cur, err := os.ReadFile(filepath.Join(dir, "intermediate.pem"))
+	if err != nil {
+		return err
+	}
+	if curBlock, _ := pem.Decode(cur); curBlock == nil || !bytes.Equal(curBlock.Bytes, certBlock.Bytes) {
+		if err := writeFile(filepath.Join(dir, "intermediate-prev.pem"), cur, 0o644); err != nil {
+			return err
+		}
+	}
+	if err := writeFile(filepath.Join(dir, "intermediate.key"), pem.EncodeToMemory(keyBlock), 0o600); err != nil {
+		return err
+	}
+	if err := writeFile(filepath.Join(dir, "intermediate.pem"), pem.EncodeToMemory(certBlock), 0o644); err != nil {
+		return err
+	}
+	if err := os.Remove(next); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func newIntermediate(root *x509.Certificate, rootKey crypto.Signer, notBefore, notAfter time.Time) (crypto.Signer, []byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: serial(), Subject: pkix.Name{CommonName: "shortca Intermediate CA"},
+		NotBefore: notBefore, NotAfter: notAfter,
+		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true,
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, root, key.Public(), rootKey)
+	return key, der, err
 }
 
 func create(dir string, now time.Time) error {
@@ -76,18 +198,7 @@ func create(dir string, now time.Time) error {
 		return err
 	}
 	root, _ := x509.ParseCertificate(rootDER)
-	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return err
-	}
-	interTpl := &x509.Certificate{
-		SerialNumber: serial(), Subject: pkix.Name{CommonName: "shortca Intermediate CA"},
-		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(3, 0, 0),
-		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true,
-		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	interDER, err := x509.CreateCertificate(rand.Reader, interTpl, root, interKey.Public(), rootKey)
+	interKey, interDER, err := newIntermediate(root, rootKey, now.Add(-time.Hour), now.AddDate(3, 0, 0))
 	if err != nil {
 		return err
 	}
@@ -108,11 +219,28 @@ func create(dir string, now time.Time) error {
 func (c *CA) Roots() []*x509.Certificate { return []*x509.Certificate{c.root} }
 
 // Intermediate returns the issuing certificate.
-func (c *CA) Intermediate() *x509.Certificate { return c.inter }
+func (c *CA) Intermediate() *x509.Certificate {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.inter
+}
+
+// Issuers returns the current intermediate and, after a rotation, the
+// previous one: certificates from either may still be valid.
+func (c *CA) Issuers() []*x509.Certificate {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.prev == nil {
+		return []*x509.Certificate{c.inter}
+	}
+	return []*x509.Certificate{c.inter, c.prev}
+}
 
 // Issue signs a certificate for names with the CSR's key. notAfter is
 // clamped to the intermediate's validity. Returns [leaf, intermediate] DER.
 func (c *CA) Issue(csr *x509.CertificateRequest, names []string, notBefore, notAfter time.Time) ([][]byte, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	if notAfter.After(c.inter.NotAfter) {
 		notAfter = c.inter.NotAfter
 	}
@@ -125,7 +253,7 @@ func (c *CA) Issue(csr *x509.CertificateRequest, names []string, notBefore, notA
 	}
 	tpl := &x509.Certificate{
 		SerialNumber:          serial(),
-		Subject:               pkix.Name{CommonName: names[0]},
+		Subject:               pkix.Name{CommonName: commonName(names)},
 		DNSNames:              names,
 		NotBefore:             notBefore,
 		NotAfter:              notAfter,
@@ -140,6 +268,18 @@ func (c *CA) Issue(csr *x509.CertificateRequest, names []string, notBefore, notA
 	return [][]byte{der, c.inter.Raw}, nil
 }
 
+// commonName picks the first name that fits ub-common-name (64
+// characters); with none, the subject is empty and the SANs carry the
+// names (RFC 5280 §4.2.1.6).
+func commonName(names []string) string {
+	for _, n := range names {
+		if len(n) <= 64 {
+			return n
+		}
+	}
+	return ""
+}
+
 // CheckCSR parses a CSR and enforces policy: valid self-signature, an
 // acceptable key, only DNS names, and exactly the order's names (case and
 // duplicates ignored; the CN, if any, must be one of them).
@@ -148,11 +288,13 @@ func CheckCSR(der []byte, orderNames []string) (*x509.CertificateRequest, error)
 	if err != nil {
 		return nil, fmt.Errorf("CSR does not parse: %w", err)
 	}
-	if err := csr.CheckSignature(); err != nil {
-		return nil, fmt.Errorf("CSR signature: %w", err)
-	}
+	// The key policy first: verifying a signature with a huge RSA key is
+	// exactly the CPU cost the policy exists to refuse.
 	if err := checkKey(csr.PublicKey); err != nil {
 		return nil, err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("CSR signature: %w", err)
 	}
 	if len(csr.IPAddresses)+len(csr.EmailAddresses)+len(csr.URIs) > 0 {
 		return nil, errors.New("CSR may only contain DNS names")
@@ -184,8 +326,8 @@ func checkKey(pub any) error {
 			return fmt.Errorf("unsupported curve %s", k.Curve.Params().Name)
 		}
 	case *rsa.PublicKey:
-		if k.N.BitLen() < 2048 {
-			return fmt.Errorf("RSA key of %d bits is too small (minimum 2048)", k.N.BitLen())
+		if k.N.BitLen() < 2048 || k.N.BitLen() > 4096 || k.E != 65537 {
+			return fmt.Errorf("unsupported RSA key (%d bits, e=%d; want 2048-4096 bits, e=65537)", k.N.BitLen(), k.E)
 		}
 	case ed25519.PublicKey:
 	default:
@@ -301,5 +443,18 @@ func writeFile(path string, b []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// syncDir makes a rename durable: without it a power loss can undo it.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

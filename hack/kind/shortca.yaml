@@ -1,5 +1,5 @@
 # shortca as a single-replica Deployment with a volume for its CA keys and
-# accounts: deleting the pod is a CA crash; the new pod reuses the same root.
+# accounts: SIGKILLing the process (or losing the pod) is a CA crash; the new pod reuses the same root.
 apiVersion: v1
 kind: Namespace
 metadata:

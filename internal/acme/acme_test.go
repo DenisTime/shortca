@@ -179,6 +179,20 @@ func TestFullFlowWithXCryptoACME(t *testing.T) {
 	if _, err := c.Register(context.Background(), &xacme.Account{}, xacme.AcceptTOS); !errors.Is(err, xacme.ErrAccountAlreadyExists) {
 		t.Errorf("second Register: %v, want ErrAccountAlreadyExists", err)
 	}
+	// ARI: unauthenticated GET, window inside the validity (before revocation:
+	// a revoked certificate is told to renew now).
+	resp, err := http.Get(e.srv.URL + "/acme/renewal-info/" + ca.CertID(leaf))
+	if err != nil || resp.StatusCode != 200 || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("renewal-info: %v %v", err, resp)
+	}
+	var ri struct {
+		W struct{ Start, End time.Time } `json:"suggestedWindow"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&ri)
+	_ = resp.Body.Close()
+	if !ri.W.Start.After(leaf.NotBefore) || !ri.W.End.Before(leaf.NotAfter) || !ri.W.Start.Before(ri.W.End) {
+		t.Errorf("window %+v outside the validity", ri.W)
+	}
 	// Revocation by the ordering account.
 	if err := c.RevokeCert(context.Background(), nil, ders[0], xacme.CRLReasonKeyCompromise); err != nil {
 		t.Fatalf("revoke: %v", err)
@@ -193,19 +207,6 @@ func TestFullFlowWithXCryptoACME(t *testing.T) {
 	_, m, _ := rr.post(e.srv.URL+"/acme/revoke-cert", rr.nonce(), nil,
 		[]byte(`{"certificate":"`+base64.RawURLEncoding.EncodeToString(ders[0])+`"}`))
 	wantProblem(t, m, "alreadyRevoked")
-	// ARI: unauthenticated GET, window inside the validity.
-	resp, err := http.Get(e.srv.URL + "/acme/renewal-info/" + ca.CertID(leaf))
-	if err != nil || resp.StatusCode != 200 || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("renewal-info: %v %v", err, resp)
-	}
-	var ri struct {
-		W struct{ Start, End time.Time } `json:"suggestedWindow"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&ri)
-	_ = resp.Body.Close()
-	if !ri.W.Start.After(leaf.NotBefore) || !ri.W.End.Before(leaf.NotAfter) || !ri.W.Start.Before(ri.W.End) {
-		t.Errorf("window %+v outside the validity", ri.W)
-	}
 }
 
 // raw sends hand-signed JWS requests, for the paths a well-behaved client
@@ -427,13 +428,16 @@ func TestRedirectToAnotherPortRejected(t *testing.T) {
 	if _, err := c.WaitAuthorization(wctx, o.AuthzURLs[0]); err == nil {
 		t.Fatal("a redirect to port 8080 must not be followed")
 	}
+	if got, _ := c.GetOrder(ctx, o.URI); got == nil || got.Status != xacme.StatusInvalid {
+		t.Errorf("the order must be invalid after the refused redirect: %+v", got)
+	}
 }
 
-// Security review: an account cannot open unbounded pending orders. The
+// Security review: an account cannot open unbounded orders. The
 // check is a raw request: x/crypto/acme retries 429s indefinitely.
 func TestPendingOrderLimit(t *testing.T) {
 	e := newEnv(t)
-	e.acme.o.MaxPendingOrders = 3
+	e.acme.o.MaxOrdersPerAccount = 3
 	c := e.client()
 	ctx := context.Background()
 	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
@@ -453,5 +457,24 @@ func TestPendingOrderLimit(t *testing.T) {
 	if code != http.StatusTooManyRequests || hdr.Get("Retry-After") == "" {
 		t.Fatalf("a 4th pending order: status %d, Retry-After %q", code, hdr.Get("Retry-After"))
 	}
+	wantProblem(t, m, "rateLimited")
+}
+
+// Automated security review: global caps bound total state, so unlimited
+// free accounts cannot bypass the per-account cap.
+func TestGlobalLimits(t *testing.T) {
+	e := newEnv(t)
+	e.acme.o.MaxTotalOrders = 1
+	e.acme.o.MaxAccounts = 2
+	_, r1 := registered(t, e)
+	_, r2 := registered(t, e)
+	if code, _, _ := r1.post(e.srv.URL+"/acme/new-order", r1.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"a.test"}]}`)); code != 201 {
+		t.Fatalf("first order: %d", code)
+	}
+	_, m, _ := r2.post(e.srv.URL+"/acme/new-order", r2.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"b.test"}]}`))
+	wantProblem(t, m, "rateLimited")
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	r3 := &raw{e: e, key: k}
+	_, m, _ = r3.post(e.srv.URL+"/acme/new-account", r3.nonce(), nil, []byte(`{"termsOfServiceAgreed":true}`))
 	wantProblem(t, m, "rateLimited")
 }

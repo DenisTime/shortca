@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 )
 
@@ -39,33 +40,93 @@ type Signed struct {
 	signature []byte
 }
 
-// ParseJWS parses a flattened JSON JWS. Fields must be unpadded base64url.
-func ParseJWS(body []byte) (*Signed, error) {
-	var raw struct {
-		Protected string `json:"protected"`
-		Payload   string `json:"payload"`
-		Signature string `json:"signature"`
+// ErrAlgorithm reports a JWS whose alg is not one ACME allows or does not
+// match the key (RFC 8555 §6.2: badSignatureAlgorithm).
+var ErrAlgorithm = errors.New("unsupported or mismatched signature algorithm")
+
+// Algorithms are the JWS algorithms shortca accepts.
+var Algorithms = []string{"ES256", "ES384", "RS256", "EdDSA"}
+
+// strictObject parses exactly one JSON object with nothing after it.
+// Member names are matched case-sensitively by the callers (Go's struct
+// decoding would match "Protected" to "protected").
+func strictObject(b []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var m map[string]json.RawMessage
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
+	if m == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data after the JSON object")
+	}
+	return m, nil
+}
+
+// stringMember reads an optional string member; a non-string is an error.
+func stringMember(m map[string]json.RawMessage, name string) (string, error) {
+	raw, ok := m[name]
+	if !ok {
+		return "", nil
+	}
+	var v string
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return "", fmt.Errorf("%q must be a string", name)
+	}
+	return v, nil
+}
+
+// ParseJWS parses a flattened JSON JWS. Fields must be unpadded base64url;
+// member names are case-sensitive; unknown members, trailing data and any
+// "crit" header (shortca implements no JWS extensions) are rejected.
+func ParseJWS(body []byte) (*Signed, error) {
+	m, err := strictObject(body)
+	if err != nil {
 		return nil, fmt.Errorf("JWS: %w", err)
 	}
-	ph, err := b64.Strict().DecodeString(raw.Protected)
+	for k := range m {
+		if k != "protected" && k != "payload" && k != "signature" {
+			return nil, fmt.Errorf("JWS: unexpected member %q (flattened JSON serialisation only)", k)
+		}
+	}
+	var raw [3]string
+	for i, name := range []string{"protected", "payload", "signature"} {
+		if _, ok := m[name]; !ok {
+			return nil, fmt.Errorf("JWS: missing %q", name)
+		}
+		if raw[i], err = stringMember(m, name); err != nil {
+			return nil, fmt.Errorf("JWS: %w", err)
+		}
+	}
+	ph, err := b64.Strict().DecodeString(raw[0])
 	if err != nil {
 		return nil, fmt.Errorf("JWS protected header: %w", err)
 	}
-	payload, err := b64.Strict().DecodeString(raw.Payload)
+	payload, err := b64.Strict().DecodeString(raw[1])
 	if err != nil {
 		return nil, fmt.Errorf("JWS payload: %w", err)
 	}
-	sig, err := b64.Strict().DecodeString(raw.Signature)
+	sig, err := b64.Strict().DecodeString(raw[2])
 	if err != nil {
 		return nil, fmt.Errorf("JWS signature: %w", err)
 	}
-	s := &Signed{Payload: payload, protected: raw.Protected, payload: raw.Payload, signature: sig}
-	if err := json.Unmarshal(ph, &s.Header); err != nil {
+	s := &Signed{Payload: payload, protected: raw[0], payload: raw[1], signature: sig}
+	h, err := strictObject(ph)
+	if err != nil {
 		return nil, fmt.Errorf("JWS protected header: %w", err)
+	}
+	if _, ok := h["crit"]; ok {
+		return nil, errors.New(`JWS protected header: "crit" names extensions shortca does not implement (RFC 7515 §4.1.11)`)
+	}
+	for name, dst := range map[string]*string{"alg": &s.Header.Alg, "nonce": &s.Header.Nonce, "url": &s.Header.URL, "kid": &s.Header.KID} {
+		if *dst, err = stringMember(h, name); err != nil {
+			return nil, fmt.Errorf("JWS protected header: %w", err)
+		}
+	}
+	if j, ok := h["jwk"]; ok && string(j) != "null" {
+		s.Header.JWK = j
 	}
 	return s, nil
 }
@@ -83,7 +144,7 @@ func (s *Signed) Verify(pub crypto.PublicKey) error {
 		case s.Header.Alg == "ES384" && k.Curve == elliptic.P384():
 			h = crypto.SHA384
 		default:
-			return fmt.Errorf("alg %q does not match an ECDSA %s key", s.Header.Alg, k.Curve.Params().Name)
+			return fmt.Errorf("%w: alg %q does not match an ECDSA %s key", ErrAlgorithm, s.Header.Alg, k.Curve.Params().Name)
 		}
 		n := (k.Curve.Params().BitSize + 7) / 8
 		if len(s.signature) != 2*n {
@@ -97,7 +158,7 @@ func (s *Signed) Verify(pub crypto.PublicKey) error {
 		}
 	case *rsa.PublicKey:
 		if s.Header.Alg != "RS256" {
-			return fmt.Errorf("alg %q does not match an RSA key", s.Header.Alg)
+			return fmt.Errorf("%w: alg %q does not match an RSA key", ErrAlgorithm, s.Header.Alg)
 		}
 		d := sha256.Sum256(input)
 		if err := rsa.VerifyPKCS1v15(k, crypto.SHA256, d[:], s.signature); err != nil {
@@ -105,13 +166,13 @@ func (s *Signed) Verify(pub crypto.PublicKey) error {
 		}
 	case ed25519.PublicKey:
 		if s.Header.Alg != "EdDSA" {
-			return fmt.Errorf("alg %q does not match an Ed25519 key", s.Header.Alg)
+			return fmt.Errorf("%w: alg %q does not match an Ed25519 key", ErrAlgorithm, s.Header.Alg)
 		}
 		if !ed25519.Verify(k, input, s.signature) {
 			return errors.New("JWS signature does not verify")
 		}
 	default:
-		return fmt.Errorf("unsupported key type %T", pub)
+		return fmt.Errorf("%w: unsupported key type %T", ErrAlgorithm, pub)
 	}
 	return nil
 }
@@ -126,8 +187,9 @@ type jwk struct {
 	D   string `json:"d,omitempty"`
 }
 
-// ParseJWK parses a public JWK: EC P-256/P-384, RSA (at least 2048 bits),
-// or OKP Ed25519. A JWK that carries private key material is rejected.
+// ParseJWK parses a public JWK: EC P-256/P-384, RSA (2048 to 4096 bits,
+// e = 65537: a huge modulus would cost seconds of CPU per unauthenticated
+// request), or OKP Ed25519. A JWK that carries private key material is rejected.
 func ParseJWK(raw []byte) (crypto.PublicKey, error) {
 	var j jwk
 	if err := json.Unmarshal(raw, &j); err != nil {
@@ -161,8 +223,8 @@ func ParseJWK(raw []byte) (crypto.PublicKey, error) {
 			return nil, errors.New("JWK: bad RSA parameters")
 		}
 		k := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
-		if k.N.BitLen() < 2048 || k.E < 3 || k.E%2 == 0 {
-			return nil, fmt.Errorf("JWK: RSA key too weak (%d bits, e=%d)", k.N.BitLen(), k.E)
+		if k.N.BitLen() < 2048 || k.N.BitLen() > 4096 || k.E != 65537 {
+			return nil, fmt.Errorf("JWK: unsupported RSA key (%d bits, e=%d; want 2048-4096 bits, e=65537)", k.N.BitLen(), k.E)
 		}
 		return k, nil
 	case "OKP":

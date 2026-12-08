@@ -7,11 +7,15 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,58 +28,108 @@ import (
 	"github.com/DenisTime/shortca/internal/store"
 )
 
-// node is a CA process that can be killed and restarted from the same
-// state directory on the same address, like a pod with a volume.
+// node is a CA in its own OS process, killed with SIGKILL and restarted
+// from the same state directory on the same address, like a pod with a
+// volume. A real process matters: an in-process "kill" (closing the
+// listener) lets handlers already running finish their writes, which is
+// exactly the crash window that must be tested.
 type node struct {
 	t        *testing.T
 	dir      string
 	addr     string
 	o        Options
 	mu       sync.Mutex
-	hs       *http.Server
-	srv      *Server
+	cmd      *exec.Cmd
+	log      *bytes.Buffer
 	root     []byte
 	restarts int
 }
 
-func (n *node) start() {
-	n.t.Helper()
-	c, err := ca.Load(n.dir+"/ca", time.Now())
-	if err != nil {
-		n.t.Fatal(err)
+// TestMain doubles as the CA process: the test binary re-executes itself
+// with SHORTCA_TEST_CA set.
+func TestMain(m *testing.M) {
+	if os.Getenv("SHORTCA_TEST_CA") == "1" {
+		runTestCA()
+		return
 	}
-	st, err := store.Open(n.dir + "/store")
+	os.Exit(m.Run())
+}
+
+func runTestCA() {
+	dir, addr := os.Getenv("SHORTCA_TEST_DIR"), os.Getenv("SHORTCA_TEST_ADDR")
+	lifetime, _ := time.ParseDuration(os.Getenv("SHORTCA_TEST_LIFETIME"))
+	fail := func(err error) { fmt.Fprintln(os.Stderr, "test CA:", err); os.Exit(2) }
+	c, err := ca.Load(dir+"/ca", time.Now())
 	if err != nil {
-		n.t.Fatal(err)
+		fail(err)
+	}
+	st, err := store.Open(dir + "/store")
+	if err != nil {
+		fail(err)
 	}
 	var ln net.Listener
-	for range 50 { // the old socket may take a moment to go away
-		if ln, err = net.Listen("tcp", n.addr); err == nil {
+	for range 100 { // the previous process's socket may take a moment to go
+		if ln, err = net.Listen("tcp", addr); err == nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if err != nil {
-		n.t.Fatal(err)
+		fail(err)
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.root == nil {
-		n.root = c.Roots()[0].Raw
-	} else if !bytes.Equal(n.root, c.Roots()[0].Raw) {
-		n.t.Error("the root changed across a restart")
-	}
-	n.srv = New(c, st, n.o)
-	n.hs = &http.Server{Handler: n.srv}
-	go func() { _ = n.hs.Serve(ln) }()
+	srv := New(c, st, Options{BaseURL: "http://" + addr, Lifetime: lifetime,
+		HTTP01Address: os.Getenv("SHORTCA_TEST_HTTP01")})
+	fail((&http.Server{Handler: srv}).Serve(ln))
 }
 
-// kill drops every connection at once and stops background work: a crash.
+func (n *node) start() {
+	n.t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "SHORTCA_TEST_CA=1", "SHORTCA_TEST_DIR="+n.dir, "SHORTCA_TEST_ADDR="+n.addr,
+		"SHORTCA_TEST_LIFETIME="+n.o.Lifetime.String(), "SHORTCA_TEST_HTTP01="+n.o.HTTP01Address)
+	n.log = &bytes.Buffer{}
+	cmd.Stdout, cmd.Stderr = n.log, n.log
+	if err := cmd.Start(); err != nil {
+		n.t.Fatal(err)
+	}
+	n.cmd = cmd
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		resp, err := http.Get(n.o.BaseURL + "/directory")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			n.t.Fatalf("the CA process did not come up: %v\n%s", err, n.log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	root, err := os.ReadFile(n.dir + "/ca/root.pem")
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	if n.root == nil {
+		n.root = root
+	} else if !bytes.Equal(n.root, root) {
+		n.t.Error("the root changed across a restart")
+	}
+}
+
+// kill is a crash: SIGKILL, no shutdown of any kind.
 func (n *node) kill() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_ = n.hs.Close()
-	n.srv.Close()
+	if n.cmd == nil {
+		return
+	}
+	_ = n.cmd.Process.Kill()
+	_ = n.cmd.Wait()
+	n.cmd = nil
 	n.restarts++
 }
 
@@ -93,6 +147,39 @@ func newNode(t *testing.T, lifetime time.Duration, resp *responder) *node {
 	n.start()
 	t.Cleanup(n.kill)
 	return n
+}
+
+// stuck lists the orders and challenges left in "processing", read
+// straight from the state files (a second store.Open would race the
+// running CA's temp files).
+func stuck(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, sub := range []string{"orders", "authz"} {
+		files, _ := filepath.Glob(filepath.Join(dir, "store", sub, "*.json"))
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				continue // swept meanwhile
+			}
+			var obj struct {
+				ID, Status string
+				Challenges []struct{ Status string }
+			}
+			if err := json.Unmarshal(b, &obj); err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			if obj.Status == store.StatusProcessing {
+				out = append(out, sub+"/"+obj.ID)
+			}
+			for _, c := range obj.Challenges {
+				if c.Status == store.StatusProcessing {
+					out = append(out, sub+"/"+obj.ID+" (challenge)")
+				}
+			}
+		}
+	}
+	return out
 }
 
 // obtain runs a whole issuance for name; any error means "try again".
@@ -292,6 +379,21 @@ loop:
 		}
 	}
 	wg.Wait()
+
+	// Nothing a kill interrupted may stay stuck: after one more crash and
+	// restart, every order and challenge caught in "processing" finishes.
+	// (The clients above simply re-order after a timeout, which would hide
+	// a stuck order; cert-manager does not.)
+	n.kill()
+	n.start()
+	deadline := time.Now().Add(15 * time.Second)
+	for left := stuck(t, n.dir); len(left) > 0; left = stuck(t, n.dir) {
+		if time.Now().After(deadline) {
+			t.Errorf("still processing 15s after the restart: %v", left)
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	var report []string
 	for i := range renewals {
