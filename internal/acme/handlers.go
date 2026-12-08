@@ -144,6 +144,10 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	if pr := decode(req, &p); pr != nil {
 		return pr
 	}
+	if s.st.PendingOrders(req.account.ID) >= s.o.MaxPendingOrders {
+		w.Header().Set("Retry-After", "60")
+		return newProblem(http.StatusTooManyRequests, "rateLimited", "too many pending orders for this account (limit %d); finish or let them expire", s.o.MaxPendingOrders)
+	}
 	if len(p.Identifiers) == 0 || len(p.Identifiers) > 100 {
 		return newProblem(http.StatusBadRequest, "malformed", "an order needs 1 to 100 identifiers")
 	}

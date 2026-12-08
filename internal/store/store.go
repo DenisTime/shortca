@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -107,48 +108,72 @@ func Open(dir string) (*Store, error) {
 			s.byThumb[a.Thumbprint] = a.ID
 		}
 	}
-	b, err = os.ReadFile(filepath.Join(dir, "pending.json"))
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	if err := loadDir(filepath.Join(dir, "orders"), func(b []byte) error {
+		var o Order
+		if err := json.Unmarshal(b, &o); err != nil {
+			return err
+		}
+		s.orders[o.ID] = &o
+		return nil
+	}); err != nil {
 		return nil, err
-	default:
-		var p pendingFile
-		if err := json.Unmarshal(b, &p); err != nil {
-			return nil, fmt.Errorf("pending.json is corrupt: %w", err)
+	}
+	if err := loadDir(filepath.Join(dir, "authz"), func(b []byte) error {
+		var z Authz
+		if err := json.Unmarshal(b, &z); err != nil {
+			return err
 		}
-		for _, o := range p.Orders {
-			s.orders[o.ID] = o
+		s.authzs[z.ID] = &z
+		for _, c := range z.Challenges {
+			s.challenges[c.ID] = z.ID
 		}
-		for _, z := range p.Authzs {
-			s.authzs[z.ID] = z
-			for _, c := range z.Challenges {
-				s.challenges[c.ID] = z.ID
-			}
-		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return s, nil
 }
 
-type pendingFile struct {
-	Orders []*Order `json:"orders"`
-	Authzs []*Authz `json:"authorizations"`
-}
-
-// savePendingLocked persists orders and authorizations (atomic, fsynced).
-func (s *Store) savePendingLocked() error {
-	p := pendingFile{Orders: []*Order{}, Authzs: []*Authz{}}
-	for _, o := range s.orders {
-		p.Orders = append(p.Orders, o)
+// loadDir feeds every *.json file in dir to f.
+func loadDir(dir string, f func([]byte) error) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
-	for _, z := range s.authzs {
-		p.Authzs = append(p.Authzs, z)
-	}
-	b, err := json.Marshal(p)
+	es, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.dir, "pending.json"), b)
+	for _, e := range es {
+		if !strings.HasSuffix(e.Name(), ".json") || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return err
+		}
+		if err := f(b); err != nil {
+			return fmt.Errorf("%s is corrupt: %w", filepath.Join(dir, e.Name()), err)
+		}
+	}
+	return nil
+}
+
+// Each order and authorization is its own file, so a mutation costs one
+// small write however many are pending.
+func (s *Store) saveOrderLocked(o *Order) error {
+	b, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.dir, "orders", o.ID+".json"), b)
+}
+
+func (s *Store) saveAuthzLocked(z *Authz) error {
+	b, err := json.Marshal(z)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.dir, "authz", z.ID+".json"), b)
 }
 
 // NewID returns a random URL-safe identifier.
@@ -231,11 +256,24 @@ func (s *Store) NewOrder(o Order) (Order, error) {
 	defer s.mu.Unlock()
 	o.ID = NewID()
 	s.orders[o.ID] = &o
-	if err := s.savePendingLocked(); err != nil {
+	if err := s.saveOrderLocked(&o); err != nil {
 		delete(s.orders, o.ID)
 		return Order{}, err
 	}
 	return o, nil
+}
+
+// PendingOrders counts an account's orders that are not finished yet.
+func (s *Store) PendingOrders(accountID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, o := range s.orders {
+		if o.AccountID == accountID && (o.Status == StatusPending || o.Status == StatusReady || o.Status == StatusProcessing) {
+			n++
+		}
+	}
+	return n
 }
 
 // Order returns a copy of an order.
@@ -276,7 +314,7 @@ func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	if err := f(o); err != nil {
 		return err
 	}
-	return s.savePendingLocked()
+	return s.saveOrderLocked(o)
 }
 
 // NewAuthz stores an authorization, assigning IDs to it and its challenges.
@@ -290,7 +328,7 @@ func (s *Store) NewAuthz(z Authz) (Authz, error) {
 		s.challenges[z.Challenges[i].ID] = z.ID
 	}
 	s.authzs[z.ID] = &z
-	if err := s.savePendingLocked(); err != nil {
+	if err := s.saveAuthzLocked(&z); err != nil {
 		return Authz{}, err
 	}
 	return s.copyAuthz(&z), nil
@@ -356,7 +394,7 @@ func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 	if err := f(z); err != nil {
 		return err
 	}
-	return s.savePendingLocked()
+	return s.saveAuthzLocked(z)
 }
 
 // Sweep drops expired orders and authorizations.
@@ -366,6 +404,7 @@ func (s *Store) Sweep(now time.Time) {
 	for id, o := range s.orders {
 		if now.After(o.Expires) {
 			delete(s.orders, id)
+			_ = os.Remove(filepath.Join(s.dir, "orders", id+".json"))
 		}
 	}
 	for id, z := range s.authzs {
@@ -374,9 +413,9 @@ func (s *Store) Sweep(now time.Time) {
 				delete(s.challenges, c.ID)
 			}
 			delete(s.authzs, id)
+			_ = os.Remove(filepath.Join(s.dir, "authz", id+".json"))
 		}
 	}
-	_ = s.savePendingLocked() // best effort: an unsaved sweep is redone next time
 }
 
 var serialRE = regexp.MustCompile(`^[0-9a-f]{1,64}$`)

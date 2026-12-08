@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -426,4 +427,31 @@ func TestRedirectToAnotherPortRejected(t *testing.T) {
 	if _, err := c.WaitAuthorization(wctx, o.AuthzURLs[0]); err == nil {
 		t.Fatal("a redirect to port 8080 must not be followed")
 	}
+}
+
+// Security review: an account cannot open unbounded pending orders. The
+// check is a raw request: x/crypto/acme retries 429s indefinitely.
+func TestPendingOrderLimit(t *testing.T) {
+	e := newEnv(t)
+	e.acme.o.MaxPendingOrders = 3
+	c := e.client()
+	ctx := context.Background()
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := c.AuthorizeOrder(ctx, xacme.DomainIDs(fmt.Sprintf("n%d.test", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acct, err := c.GetReg(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &raw{e: e, key: c.Key, kid: acct.URI}
+	code, m, hdr := r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"n4.test"}]}`))
+	if code != http.StatusTooManyRequests || hdr.Get("Retry-After") == "" {
+		t.Fatalf("a 4th pending order: status %d, Retry-After %q", code, hdr.Get("Retry-After"))
+	}
+	wantProblem(t, m, "rateLimited")
 }

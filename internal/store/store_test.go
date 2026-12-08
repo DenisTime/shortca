@@ -2,6 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -144,4 +148,48 @@ func TestRevocationPersists(t *testing.T) {
 	if _, err := s2.MarkRevoked("ffff"); err == nil {
 		t.Fatal("unknown serial must be an error")
 	}
+}
+
+// Security review: each mutation writes only its own object, so the cost of
+// a write does not grow with the number of pending orders.
+func TestPendingStateIsOneFilePerObject(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	var ids []string
+	for range 50 {
+		o, err := s.NewOrder(Order{AccountID: "a", Status: StatusPending, Expires: now.Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, o.ID)
+	}
+	if n := countFiles(t, filepath.Join(dir, "orders")); n != 50 {
+		t.Fatalf("%d order files, want one per order (50)", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pending.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("no whole-state snapshot file may be written")
+	}
+	if got := s.PendingOrders("a"); got != 50 {
+		t.Fatalf("PendingOrders = %d, want 50", got)
+	}
+	s.Sweep(now.Add(2 * time.Hour))
+	if n := countFiles(t, filepath.Join(dir, "orders")); n != 0 {
+		t.Fatalf("a sweep must delete the files, %d left", n)
+	}
+	_ = ids
+}
+
+func countFiles(t *testing.T, dir string) int {
+	t.Helper()
+	es, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range es {
+		if !strings.HasPrefix(e.Name(), ".") {
+			n++
+		}
+	}
+	return n
 }

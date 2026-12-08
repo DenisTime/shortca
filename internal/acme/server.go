@@ -25,12 +25,13 @@ import (
 
 // Options configure the server.
 type Options struct {
-	BaseURL       string        // externally visible scheme://host[:port], no trailing slash
-	Lifetime      time.Duration // default certificate lifetime (default 24h)
-	MaxLifetime   time.Duration // longest notAfter a client may request (default 7 days)
-	HTTP01Address string        // test clusters: dial this host:port for every HTTP-01 check
-	Now           func() time.Time
-	Logger        *slog.Logger
+	BaseURL          string        // externally visible scheme://host[:port], no trailing slash
+	Lifetime         time.Duration // default certificate lifetime (default 24h)
+	MaxLifetime      time.Duration // longest notAfter a client may request (default 7 days)
+	HTTP01Address    string        // test clusters: dial this host:port for every HTTP-01 check
+	MaxPendingOrders int           // per account (default 300); more is rateLimited
+	Now              func() time.Time
+	Logger           *slog.Logger
 }
 
 // Server handles ACME requests.
@@ -55,6 +56,9 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.MaxPendingOrders == 0 {
+		o.MaxPendingOrders = 300
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
