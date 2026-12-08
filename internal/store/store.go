@@ -395,6 +395,20 @@ func (s *Store) NewAuthz(z Authz) (Authz, error) {
 	return s.copyAuthz(&z), nil
 }
 
+// ValidAuthzNames returns the identifiers an account holds valid,
+// unexpired authorizations for.
+func (s *Store) ValidAuthzNames(accountID string, now time.Time) map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := map[string]bool{}
+	for _, z := range s.authzs {
+		if z.AccountID == accountID && z.Status == StatusValid && now.Before(z.Expires) {
+			names[z.Identifier] = true
+		}
+	}
+	return names
+}
+
 // Processing returns the authorizations that have a challenge being
 // validated: after a restart their validation must be resumed.
 func (s *Store) Processing() []Authz {

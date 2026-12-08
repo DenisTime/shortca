@@ -638,8 +638,8 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 		return newProblem(http.StatusNotFound, "malformed", "unknown certificate")
 	}
 	switch {
-	case req.account != nil && req.account.ID != rec.Account:
-		return newProblem(http.StatusForbidden, "unauthorized", "the account did not order this certificate")
+	case req.account != nil && req.account.ID != rec.Account && !s.authorizedFor(req.account.ID, leaf):
+		return newProblem(http.StatusForbidden, "unauthorized", "the account neither ordered this certificate nor holds valid authorizations for all its names")
 	case req.account == nil:
 		spki, err := x509.MarshalPKIXPublicKey(req.key)
 		if err != nil || !bytes.Equal(spki, leaf.RawSubjectPublicKeyInfo) {
@@ -655,6 +655,18 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 	}
 	w.WriteHeader(http.StatusOK)
 	return nil
+}
+
+// authorizedFor reports whether an account holds valid, unexpired
+// authorizations for every name in c (RFC 8555 §7.6).
+func (s *Server) authorizedFor(accountID string, c *x509.Certificate) bool {
+	held := s.st.ValidAuthzNames(accountID, s.o.Now())
+	for _, n := range c.DNSNames {
+		if !held[n] {
+			return false
+		}
+	}
+	return len(c.DNSNames) > 0
 }
 
 // issuedHere reports whether the current or the previous intermediate
