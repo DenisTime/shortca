@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -114,12 +115,16 @@ func (s *Server) accountOrders(w http.ResponseWriter, r *http.Request, req *requ
 
 var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
+// validDNSName accepts LDH host names only. IP addresses (and anything
+// with an all-numeric last label, which no TLD is) are rejected: an IP is a
+// different ACME identifier type (RFC 8738), and accepting it as "dns"
+// would let an account point the validator at any address.
 func validDNSName(n string) bool {
-	if len(n) == 0 || len(n) > 253 {
+	if len(n) == 0 || len(n) > 253 || net.ParseIP(n) != nil {
 		return false
 	}
 	labels := strings.Split(n, ".")
-	if len(labels) < 2 {
+	if len(labels) < 2 || strings.Trim(labels[len(labels)-1], "0123456789") == "" {
 		return false
 	}
 	for _, l := range labels {

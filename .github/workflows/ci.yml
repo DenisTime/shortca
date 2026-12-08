@@ -1,0 +1,40 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - name: tests (RFC 8555 conformance against x/crypto/acme, chaos test with CA restarts)
+        run: go test -race -count=1 -coverpkg=./internal/...,./cmd/... -coverprofile=cover.out ./...
+      - run: go tool cover -func=cover.out | tail -1
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.12
+
+  kind-chaos:
+    # shortca behind cert-manager in kind; the CA pod is deleted every minute
+    # while a 1-hour certificate renews about once a minute.
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go install sigs.k8s.io/kind@v0.33.0
+      - run: hack/kind-demo.sh up
+      - run: CHAOS_MINUTES=5 hack/kind-demo.sh chaos

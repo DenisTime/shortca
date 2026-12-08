@@ -1,0 +1,37 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: shortca
+spec:
+  acme:
+    server: https://shortca.shortca.svc:14000/directory
+    caBundle: ROOT_CA_BUNDLE
+    privateKeySecretRef:
+      name: shortca-account
+    solvers:
+      - http01:
+          ingress:
+            ingressClassName: contour
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+# One-hour certificates renewed when 58 minutes remain: a renewal about
+# every minute, so a few minutes of chaos cover several renewals.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: app
+  namespace: demo
+spec:
+  secretName: app-tls
+  dnsNames: [app.demo.test]
+  duration: 1h
+  renewBefore: 58m
+  privateKey:
+    rotationPolicy: Always
+  issuerRef:
+    name: shortca
+    kind: ClusterIssuer

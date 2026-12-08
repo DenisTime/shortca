@@ -1,0 +1,69 @@
+# shortca as a single-replica Deployment with a volume for its CA keys and
+# accounts: deleting the pod is a CA crash; the new pod reuses the same root.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shortca
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shortca-state
+  namespace: shortca
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shortca
+  namespace: shortca
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: shortca}
+  template:
+    metadata:
+      labels: {app: shortca}
+    spec:
+      securityContext:
+        fsGroup: 65532
+      containers:
+        - name: shortca
+          image: shortca:dev
+          imagePullPolicy: Never
+          args:
+            - serve
+            - --state=/state
+            - --listen=:14000
+            - --tls-names=shortca.shortca.svc,shortca.shortca.svc.cluster.local
+            - --base-url=https://shortca.shortca.svc:14000
+            - --lifetime=1h
+          ports:
+            - containerPort: 14000
+          readinessProbe:
+            httpGet: {path: /healthz, port: 14000, scheme: HTTPS}
+            periodSeconds: 2
+          volumeMounts:
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: shortca-state
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shortca
+  namespace: shortca
+spec:
+  selector: {app: shortca}
+  ports:
+    - port: 14000
+      targetPort: 14000

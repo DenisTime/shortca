@@ -317,6 +317,11 @@ func TestJWSRejections(t *testing.T) {
 	wantProblem(t, m, "rejectedIdentifier")
 	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"ip","value":"10.0.0.1"}]}`))
 	wantProblem(t, m, "unsupportedIdentifier")
+	// An IP address or a numeric TLD is not a DNS name, whatever the type says.
+	for _, v := range []string{"10.0.0.1", "169.254.169.254", "app.123"} {
+		_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"`+v+`"}]}`))
+		wantProblem(t, m, "rejectedIdentifier")
+	}
 }
 
 func TestBadCSRRejected(t *testing.T) {
@@ -384,5 +389,41 @@ func TestDirectoryAndNonce(t *testing.T) {
 	a, b := (&raw{e: e}).nonce(), (&raw{e: e}).nonce()
 	if a == "" || a == b {
 		t.Errorf("nonces must be fresh: %q %q", a, b)
+	}
+}
+
+// RFC 8555 §8.3: redirects are followed only to port 80 (http here); another
+// port would turn the validator into a port scanner. The responder serves
+// the right answer on :8080, so only the port rule can make this fail.
+func TestRedirectToAnotherPortRejected(t *testing.T) {
+	e := newEnv(t)
+	e.resp.handler = func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.Host, ":8080") {
+			http.Redirect(w, r, "http://"+r.Host+":8080"+r.URL.Path, http.StatusFound)
+			return
+		}
+		token := strings.TrimPrefix(r.URL.Path, "/.well-known/acme-challenge/")
+		e.resp.mu.Lock()
+		a := e.resp.answers[token]
+		e.resp.mu.Unlock()
+		_, _ = io.WriteString(w, a)
+	}
+	c := e.client()
+	ctx := context.Background()
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("a.test"))
+	z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	ch := z.Challenges[0]
+	ka, _ := c.HTTP01ChallengeResponse(ch.Token)
+	e.resp.set(ch.Token, ka)
+	if _, err := c.Accept(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := c.WaitAuthorization(wctx, o.AuthzURLs[0]); err == nil {
+		t.Fatal("a redirect to port 8080 must not be followed")
 	}
 }

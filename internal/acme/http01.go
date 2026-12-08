@@ -43,6 +43,12 @@ func (s *Server) http01(ctx context.Context, domain, token, keyAuth string) erro
 			if req.URL.Scheme != "http" {
 				return fmt.Errorf("redirect to %s is not followed (http only)", req.URL.Scheme)
 			}
+			if p := req.URL.Port(); p != "" && p != "80" {
+				return fmt.Errorf("redirect to port %s is not followed (RFC 8555 §8.3: port 80 only)", p)
+			}
+			if net.ParseIP(req.URL.Hostname()) != nil {
+				return fmt.Errorf("redirect to an IP address is not followed")
+			}
 			return nil
 		},
 	}
