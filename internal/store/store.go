@@ -206,6 +206,19 @@ func (s *Store) Order(id string) (Order, bool) {
 	return c, true
 }
 
+// OrdersByAccount lists the (in-memory) order IDs of an account.
+func (s *Store) OrdersByAccount(accountID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for id, o := range s.orders {
+		if o.AccountID == accountID {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // UpdateOrder changes an order atomically.
 func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	s.mu.Lock()
@@ -298,6 +311,7 @@ var serialRE = regexp.MustCompile(`^[0-9a-f]{1,64}$`)
 type certFile struct {
 	Account string `json:"account"`
 	PEM     []byte `json:"pem"`
+	Revoked bool   `json:"revoked,omitempty"`
 }
 
 // PutCert persists an issued certificate chain under its hex serial.
@@ -305,7 +319,7 @@ func (s *Store) PutCert(serial, accountID string, pemChain []byte) error {
 	if !serialRE.MatchString(serial) {
 		return fmt.Errorf("bad serial %q", serial)
 	}
-	b, err := json.Marshal(certFile{accountID, pemChain})
+	b, err := json.Marshal(certFile{Account: accountID, PEM: pemChain})
 	if err != nil {
 		return err
 	}
@@ -326,6 +340,32 @@ func (s *Store) Cert(serial string) (pemChain []byte, accountID string, ok bool)
 		return nil, "", false
 	}
 	return f.PEM, f.Account, true
+}
+
+// MarkRevoked records a revocation; already reports a previous one.
+func (s *Store) MarkRevoked(serial string) (already bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !serialRE.MatchString(serial) {
+		return false, fmt.Errorf("bad serial %q", serial)
+	}
+	path := filepath.Join(s.dir, "certs", serial+".json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("unknown certificate %s", serial)
+	}
+	var f certFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return false, err
+	}
+	if f.Revoked {
+		return true, nil
+	}
+	f.Revoked = true
+	if b, err = json.Marshal(f); err != nil {
+		return false, err
+	}
+	return false, writeAtomic(path, b)
 }
 
 func writeAtomic(path string, b []byte) error {

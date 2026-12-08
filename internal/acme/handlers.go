@@ -1,0 +1,525 @@
+package acme
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/jose"
+	"github.com/DenisTime/shortca/internal/store"
+)
+
+const pendingTTL = time.Hour // orders and authorizations
+
+// --- accounts ---
+
+func (s *Server) accountJSON(a store.Account) map[string]any {
+	m := map[string]any{"status": a.Status, "orders": s.url(pathAccount + a.ID + "/orders")}
+	if len(a.Contact) > 0 {
+		m["contact"] = a.Contact
+	}
+	return m
+}
+
+func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	var p struct {
+		Contact            []string `json:"contact"`
+		OnlyReturnExisting bool     `json:"onlyReturnExisting"`
+	}
+	if pr := decode(req, &p); pr != nil {
+		return pr
+	}
+	for _, c := range p.Contact {
+		if !strings.HasPrefix(c, "mailto:") {
+			return newProblem(http.StatusBadRequest, "unsupportedContact", "only mailto: contacts are supported, got %q", c)
+		}
+	}
+	tp, err := jose.Thumbprint(req.key)
+	if err != nil {
+		return newProblem(http.StatusBadRequest, "badPublicKey", "%v", err)
+	}
+	if p.OnlyReturnExisting {
+		a, ok := s.st.AccountByThumbprint(tp)
+		if !ok {
+			return newProblem(http.StatusBadRequest, "accountDoesNotExist", "no account for this key")
+		}
+		w.Header().Set("Location", s.url(pathAccount+a.ID))
+		writeJSON(w, http.StatusOK, s.accountJSON(a))
+		return nil
+	}
+	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, s.o.Now())
+	if err != nil {
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
+	w.Header().Set("Location", s.url(pathAccount+a.ID))
+	status := http.StatusCreated
+	if existed {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, s.accountJSON(a))
+	return nil
+}
+
+func (s *Server) account(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if r.PathValue("id") != req.account.ID {
+		return newProblem(http.StatusUnauthorized, "unauthorized", "this is not your account")
+	}
+	if len(req.jws.Payload) > 0 {
+		var p struct {
+			Contact []string `json:"contact"`
+			Status  string   `json:"status"`
+		}
+		if pr := decode(req, &p); pr != nil {
+			return pr
+		}
+		if p.Status != "" && p.Status != store.StatusDeactivated {
+			return newProblem(http.StatusBadRequest, "malformed", "status may only be set to deactivated")
+		}
+		if err := s.st.UpdateAccount(req.account.ID, func(a *store.Account) {
+			if p.Contact != nil {
+				a.Contact = p.Contact
+			}
+			if p.Status != "" {
+				a.Status = p.Status
+			}
+		}); err != nil {
+			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		}
+	}
+	a, _ := s.st.AccountByID(req.account.ID)
+	writeJSON(w, http.StatusOK, s.accountJSON(a))
+	return nil
+}
+
+func (s *Server) accountOrders(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if r.PathValue("id") != req.account.ID {
+		return newProblem(http.StatusUnauthorized, "unauthorized", "this is not your account")
+	}
+	urls := []string{}
+	for _, id := range s.st.OrdersByAccount(req.account.ID) {
+		urls = append(urls, s.url(pathOrder+id))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"orders": urls})
+	return nil
+}
+
+// --- orders ---
+
+var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func validDNSName(n string) bool {
+	if len(n) == 0 || len(n) > 253 {
+		return false
+	}
+	labels := strings.Split(n, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if !labelRE.MatchString(l) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	var p struct {
+		Identifiers []struct{ Type, Value string } `json:"identifiers"`
+		NotBefore   time.Time                      `json:"notBefore"`
+		NotAfter    time.Time                      `json:"notAfter"`
+	}
+	if pr := decode(req, &p); pr != nil {
+		return pr
+	}
+	if len(p.Identifiers) == 0 || len(p.Identifiers) > 100 {
+		return newProblem(http.StatusBadRequest, "malformed", "an order needs 1 to 100 identifiers")
+	}
+	var names []string
+	for _, id := range p.Identifiers {
+		if id.Type != "dns" {
+			return newProblem(http.StatusBadRequest, "unsupportedIdentifier", "identifier type %q is not supported", id.Type)
+		}
+		v := strings.ToLower(id.Value)
+		if strings.HasPrefix(v, "*.") {
+			return newProblem(http.StatusBadRequest, "rejectedIdentifier", "wildcards need dns-01, which shortca does not offer: %q", id.Value)
+		}
+		if !validDNSName(v) {
+			return newProblem(http.StatusBadRequest, "rejectedIdentifier", "%q is not a valid DNS name", id.Value)
+		}
+		names = append(names, v)
+	}
+	names = ca.NormalizeNames(names)
+	now := s.o.Now()
+	if !p.NotAfter.IsZero() && (p.NotAfter.Before(now) || p.NotAfter.After(now.Add(s.o.MaxLifetime))) {
+		return newProblem(http.StatusBadRequest, "malformed", "notAfter must be within %v from now", s.o.MaxLifetime)
+	}
+	if !p.NotBefore.IsZero() && (p.NotBefore.Before(now.Add(-time.Hour)) || p.NotBefore.After(now.Add(s.o.MaxLifetime))) {
+		return newProblem(http.StatusBadRequest, "malformed", "unsupported notBefore")
+	}
+	expires := now.Add(pendingTTL)
+	var authzIDs []string
+	for _, n := range names {
+		z := s.st.NewAuthz(store.Authz{
+			AccountID: req.account.ID, Identifier: n, Status: store.StatusPending, Expires: expires,
+			Challenges: []store.Challenge{{Type: "http-01", Token: store.NewID() + store.NewID(), Status: store.StatusPending}},
+		})
+		authzIDs = append(authzIDs, z.ID)
+	}
+	o := s.st.NewOrder(store.Order{AccountID: req.account.ID, Status: store.StatusPending, Expires: expires,
+		Identifiers: names, NotBefore: p.NotBefore, NotAfter: p.NotAfter, AuthzIDs: authzIDs})
+	w.Header().Set("Location", s.url(pathOrder+o.ID))
+	writeJSON(w, http.StatusCreated, s.orderJSON(o))
+	return nil
+}
+
+// refreshOrder moves a pending order to ready or invalid from its
+// authorizations' states. Statuses only move forward, so reading the
+// authorizations first and then updating is safe.
+func (s *Server) refreshOrder(id string) (store.Order, bool) {
+	o, ok := s.st.Order(id)
+	if !ok || o.Status != store.StatusPending {
+		return o, ok
+	}
+	all, invalid := true, ""
+	for _, zid := range o.AuthzIDs {
+		z, ok := s.st.Authz(zid)
+		switch {
+		case !ok:
+			all, invalid = false, "an authorization expired"
+		case z.Status == store.StatusInvalid:
+			all, invalid = false, "authorization for "+z.Identifier+" failed"
+		case z.Status != store.StatusValid:
+			all = false
+		}
+	}
+	if invalid == "" && !all {
+		return o, true
+	}
+	_ = s.st.UpdateOrder(id, func(o *store.Order) error {
+		if o.Status != store.StatusPending {
+			return nil
+		}
+		if invalid != "" {
+			o.Status, o.Error = store.StatusInvalid, invalid
+		} else {
+			o.Status = store.StatusReady
+		}
+		return nil
+	})
+	return s.st.Order(id)
+}
+
+func (s *Server) orderJSON(o store.Order) map[string]any {
+	ids := []map[string]string{}
+	for _, n := range o.Identifiers {
+		ids = append(ids, map[string]string{"type": "dns", "value": n})
+	}
+	authz := []string{}
+	for _, z := range o.AuthzIDs {
+		authz = append(authz, s.url(pathAuthz+z))
+	}
+	m := map[string]any{
+		"status": o.Status, "expires": o.Expires.UTC().Format(time.RFC3339),
+		"identifiers": ids, "authorizations": authz, "finalize": s.url(pathFinalize + o.ID),
+	}
+	if !o.NotBefore.IsZero() {
+		m["notBefore"] = o.NotBefore.UTC().Format(time.RFC3339)
+	}
+	if !o.NotAfter.IsZero() {
+		m["notAfter"] = o.NotAfter.UTC().Format(time.RFC3339)
+	}
+	if o.CertSerial != "" {
+		m["certificate"] = s.url(pathCert + o.CertSerial)
+	}
+	if o.Error != "" {
+		m["error"] = newProblem(http.StatusForbidden, "unauthorized", "%s", o.Error)
+	}
+	return m
+}
+
+func (s *Server) ownOrder(id string, req *request) (store.Order, *problem) {
+	o, ok := s.refreshOrder(id)
+	if !ok || o.AccountID != req.account.ID {
+		return o, newProblem(http.StatusNotFound, "malformed", "no such order")
+	}
+	return o, nil
+}
+
+func (s *Server) order(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if pr := postAsGet(req); pr != nil {
+		return pr
+	}
+	o, pr := s.ownOrder(r.PathValue("id"), req)
+	if pr != nil {
+		return pr
+	}
+	writeJSON(w, http.StatusOK, s.orderJSON(o))
+	return nil
+}
+
+// --- authorizations and challenges ---
+
+func (s *Server) challengeJSON(c store.Challenge) map[string]any {
+	m := map[string]any{"type": c.Type, "url": s.url(pathChallenge + c.ID), "token": c.Token, "status": c.Status}
+	if !c.Validated.IsZero() {
+		m["validated"] = c.Validated.UTC().Format(time.RFC3339)
+	}
+	if c.Error != "" {
+		m["error"] = newProblem(http.StatusForbidden, "incorrectResponse", "%s", c.Error)
+	}
+	return m
+}
+
+func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if len(req.jws.Payload) > 0 {
+		return newProblem(http.StatusBadRequest, "malformed", "authorization deactivation is not supported")
+	}
+	z, ok := s.st.Authz(r.PathValue("id"))
+	if !ok || z.AccountID != req.account.ID {
+		return newProblem(http.StatusNotFound, "malformed", "no such authorization")
+	}
+	chals := []map[string]any{}
+	for _, c := range z.Challenges {
+		chals = append(chals, s.challengeJSON(c))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"identifier": map[string]string{"type": "dns", "value": z.Identifier},
+		"status":     z.Status, "expires": z.Expires.UTC().Format(time.RFC3339), "challenges": chals,
+	})
+	return nil
+}
+
+func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	id := r.PathValue("id")
+	z, ok := s.st.AuthzForChallenge(id)
+	if !ok || z.AccountID != req.account.ID {
+		return newProblem(http.StatusNotFound, "malformed", "no such challenge")
+	}
+	start := false
+	if len(req.jws.Payload) > 0 { // "{}" asks the server to validate; empty is POST-as-GET
+		_ = s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
+			for i := range a.Challenges {
+				if a.Challenges[i].ID == id && a.Challenges[i].Status == store.StatusPending && a.Status == store.StatusPending {
+					a.Challenges[i].Status = store.StatusProcessing
+					start = true
+				}
+			}
+			return nil
+		})
+	}
+	z, _ = s.st.AuthzForChallenge(id)
+	var c store.Challenge
+	for _, ch := range z.Challenges {
+		if ch.ID == id {
+			c = ch
+		}
+	}
+	if start {
+		keyAuth, err := jose.KeyAuthorization(c.Token, req.key)
+		if err != nil {
+			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.validate(z.ID, id, z.Identifier, c.Token, keyAuth)
+		}()
+	}
+	w.Header().Add("Link", "<"+s.url(pathAuthz+z.ID)+">;rel=\"up\"")
+	writeJSON(w, http.StatusOK, s.challengeJSON(c))
+	return nil
+}
+
+func (s *Server) validate(authzID, challID, domain, token, keyAuth string) {
+	err := s.http01(s.ctx, domain, token, keyAuth)
+	now := s.o.Now()
+	_ = s.st.UpdateAuthz(authzID, func(z *store.Authz) error {
+		for i := range z.Challenges {
+			if z.Challenges[i].ID != challID {
+				continue
+			}
+			if err != nil {
+				z.Challenges[i].Status, z.Challenges[i].Error = store.StatusInvalid, err.Error()
+				z.Status = store.StatusInvalid
+			} else {
+				z.Challenges[i].Status, z.Challenges[i].Validated = store.StatusValid, now
+				z.Status = store.StatusValid
+			}
+		}
+		return nil
+	})
+	s.o.Logger.Info("http-01", "domain", domain, "ok", err == nil, "err", err)
+}
+
+// --- finalization, download, revocation ---
+
+func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	var p struct {
+		CSR string `json:"csr"`
+	}
+	if pr := decode(req, &p); pr != nil {
+		return pr
+	}
+	o, pr := s.ownOrder(r.PathValue("id"), req)
+	if pr != nil {
+		return pr
+	}
+	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
+		if o.Status != store.StatusReady {
+			return newProblem(http.StatusForbidden, "orderNotReady", "order is %s, not ready", o.Status)
+		}
+		o.Status = store.StatusProcessing
+		return nil
+	}); err != nil {
+		if pp, ok := err.(*problem); ok {
+			return pp
+		}
+		return newProblem(http.StatusNotFound, "malformed", "%v", err)
+	}
+	back := func() {
+		_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error { o.Status = store.StatusReady; return nil })
+	}
+	der, err := base64.RawURLEncoding.DecodeString(p.CSR)
+	if err != nil {
+		back()
+		return newProblem(http.StatusBadRequest, "badCSR", "csr is not base64url: %v", err)
+	}
+	csr, err := ca.CheckCSR(der, o.Identifiers)
+	if err != nil {
+		back()
+		return newProblem(http.StatusBadRequest, "badCSR", "%v", err)
+	}
+	notBefore := s.o.Now().Add(-time.Minute).Truncate(time.Second)
+	if !o.NotBefore.IsZero() {
+		notBefore = o.NotBefore
+	}
+	notAfter := notBefore.Add(s.o.Lifetime)
+	if !o.NotAfter.IsZero() {
+		notAfter = o.NotAfter
+	}
+	chain, err := s.ca.Issue(csr, o.Identifiers, notBefore, notAfter)
+	if err != nil {
+		back()
+		return newProblem(http.StatusInternalServerError, "serverInternal", "issuance: %v", err)
+	}
+	leaf, _ := x509.ParseCertificate(chain[0])
+	serial := leaf.SerialNumber.Text(16)
+	var pemChain bytes.Buffer
+	for _, c := range chain {
+		_ = pem.Encode(&pemChain, &pem.Block{Type: "CERTIFICATE", Bytes: c})
+	}
+	if err := s.st.PutCert(serial, req.account.ID, pemChain.Bytes()); err != nil {
+		back()
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
+	_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error {
+		o.Status, o.CertSerial = store.StatusValid, serial
+		return nil
+	})
+	s.o.Logger.Info("issued", "names", o.Identifiers, "serial", serial, "not_after", leaf.NotAfter)
+	o, _ = s.st.Order(o.ID)
+	w.Header().Set("Location", s.url(pathOrder+o.ID))
+	writeJSON(w, http.StatusOK, s.orderJSON(o))
+	return nil
+}
+
+func (s *Server) cert(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	if pr := postAsGet(req); pr != nil {
+		return pr
+	}
+	chain, owner, ok := s.st.Cert(r.PathValue("serial"))
+	if !ok || owner != req.account.ID {
+		return newProblem(http.StatusNotFound, "malformed", "no such certificate")
+	}
+	w.Header().Set("Content-Type", "application/pem-certificate-chain")
+	_, _ = w.Write(chain)
+	return nil
+}
+
+func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *problem {
+	var p struct {
+		Certificate string `json:"certificate"`
+		Reason      *int   `json:"reason"`
+	}
+	if pr := decode(req, &p); pr != nil {
+		return pr
+	}
+	der, err := base64.RawURLEncoding.DecodeString(p.Certificate)
+	if err != nil {
+		return newProblem(http.StatusBadRequest, "malformed", "certificate is not base64url")
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil || leaf.CheckSignatureFrom(s.ca.Intermediate()) != nil {
+		return newProblem(http.StatusNotFound, "malformed", "not a certificate issued by this CA")
+	}
+	if p.Reason != nil && (*p.Reason < 0 || *p.Reason > 10 || *p.Reason == 7) {
+		return newProblem(http.StatusBadRequest, "badRevocationReason", "reason %d", *p.Reason)
+	}
+	serial := leaf.SerialNumber.Text(16)
+	_, owner, ok := s.st.Cert(serial)
+	if !ok {
+		return newProblem(http.StatusNotFound, "malformed", "unknown certificate")
+	}
+	switch {
+	case req.account != nil && req.account.ID != owner:
+		return newProblem(http.StatusForbidden, "unauthorized", "the account did not order this certificate")
+	case req.account == nil:
+		spki, err := x509.MarshalPKIXPublicKey(req.key)
+		if err != nil || !bytes.Equal(spki, leaf.RawSubjectPublicKeyInfo) {
+			return newProblem(http.StatusForbidden, "unauthorized", "the JWS key is not the certificate's key")
+		}
+	}
+	already, err := s.st.MarkRevoked(serial)
+	if err != nil {
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
+	if already {
+		return newProblem(http.StatusBadRequest, "alreadyRevoked", "certificate %s is already revoked", serial)
+	}
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// --- ACME Renewal Information (RFC 9773) ---
+
+func (s *Server) renewalInfo(w http.ResponseWriter, r *http.Request) {
+	aki, serialB64, ok := strings.Cut(r.PathValue("id"), ".")
+	akiRaw, err1 := base64.RawURLEncoding.DecodeString(aki)
+	serialRaw, err2 := base64.RawURLEncoding.DecodeString(serialB64)
+	if !ok || err1 != nil || err2 != nil || len(serialRaw) == 0 {
+		writeProblem(w, newProblem(http.StatusBadRequest, "malformed", "certificate ID must be base64url(AKI).base64url(serial)"))
+		return
+	}
+	if !bytes.Equal(akiRaw, s.ca.Intermediate().SubjectKeyId) {
+		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "not issued by this CA"))
+		return
+	}
+	pemChain, _, found := s.st.Cert(new(big.Int).SetBytes(serialRaw).Text(16))
+	block, _ := pem.Decode(pemChain)
+	if !found || block == nil {
+		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "unknown certificate"))
+		return
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		writeProblem(w, newProblem(http.StatusInternalServerError, "serverInternal", "%v", err))
+		return
+	}
+	start, end := ca.Window(leaf)
+	retry := min(6*time.Hour, max(time.Second, leaf.NotAfter.Sub(leaf.NotBefore)/12))
+	w.Header().Set("Retry-After", strconvSeconds(retry))
+	writeJSON(w, http.StatusOK, map[string]any{"suggestedWindow": map[string]string{
+		"start": start.UTC().Format(time.RFC3339), "end": end.UTC().Format(time.RFC3339)}})
+}
+
+func strconvSeconds(d time.Duration) string {
+	return big.NewInt(int64(d / time.Second)).String()
+}

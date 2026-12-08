@@ -102,3 +102,19 @@ func TestConcurrentAccountCreation(t *testing.T) {
 		t.Fatalf("%d accounts created for one key, want 1", n)
 	}
 }
+
+func TestRevocationPersists(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	_ = s.PutCert("0abc", "acct-1", []byte("PEM"))
+	if already, err := s.MarkRevoked("0abc"); err != nil || already {
+		t.Fatalf("first revoke: %v %v", already, err)
+	}
+	s2, _ := Open(dir)
+	if already, err := s2.MarkRevoked("0abc"); err != nil || !already {
+		t.Fatalf("revocation must survive a reopen: %v %v", already, err)
+	}
+	if _, err := s2.MarkRevoked("ffff"); err == nil {
+		t.Fatal("unknown serial must be an error")
+	}
+}

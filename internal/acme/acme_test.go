@@ -1,0 +1,388 @@
+package acme
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	xacme "golang.org/x/crypto/acme"
+
+	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/jose"
+	"github.com/DenisTime/shortca/internal/store"
+)
+
+// responder answers HTTP-01 challenges for any host, the way an ingress
+// would; the CA reaches it through Options.HTTP01Address.
+type responder struct {
+	mu      sync.Mutex
+	answers map[string]string
+	handler http.HandlerFunc // overrides answers when set (hostile responders)
+}
+
+func (r *responder) set(token, keyAuth string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.answers[token] = keyAuth
+}
+
+func (r *responder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	r.mu.Lock()
+	h := r.handler
+	r.mu.Unlock()
+	if h != nil {
+		h(w, req)
+		return
+	}
+	token := strings.TrimPrefix(req.URL.Path, "/.well-known/acme-challenge/")
+	r.mu.Lock()
+	a, ok := r.answers[token]
+	r.mu.Unlock()
+	if !ok {
+		http.NotFound(w, req)
+		return
+	}
+	_, _ = io.WriteString(w, a)
+}
+
+type env struct {
+	t    *testing.T
+	srv  *httptest.Server
+	acme *Server
+	ca   *ca.CA
+	resp *responder
+}
+
+const lifetime = 6 * time.Hour
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	dir := t.TempDir()
+	c, err := ca.Load(dir+"/ca", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir + "/store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := &responder{answers: map[string]string{}}
+	rs := httptest.NewServer(resp)
+	t.Cleanup(rs.Close)
+	e := &env{t: t, ca: c, resp: resp}
+	e.srv = httptest.NewUnstartedServer(nil)
+	e.srv.Start()
+	e.acme = New(c, st, Options{BaseURL: e.srv.URL, Lifetime: lifetime, MaxLifetime: 7 * 24 * time.Hour,
+		HTTP01Address: rs.Listener.Addr().String()})
+	e.srv.Config.Handler = e.acme
+	t.Cleanup(func() { e.srv.Close(); e.acme.Close() })
+	return e
+}
+
+func (e *env) client() *xacme.Client {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return &xacme.Client{Key: k, DirectoryURL: e.srv.URL + "/directory"}
+}
+
+// authorize registers c and drives an order for names to "ready".
+func (e *env) authorize(c *xacme.Client, names ...string) *xacme.Order {
+	e.t.Helper()
+	ctx := context.Background()
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil && !errors.Is(err, xacme.ErrAccountAlreadyExists) {
+		e.t.Fatal(err)
+	}
+	o, err := c.AuthorizeOrder(ctx, xacme.DomainIDs(names...))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, u := range o.AuthzURLs {
+		z, err := c.GetAuthorization(ctx, u)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		var chal *xacme.Challenge
+		for _, ch := range z.Challenges {
+			if ch.Type == "http-01" {
+				chal = ch
+			}
+		}
+		ka, _ := c.HTTP01ChallengeResponse(chal.Token)
+		e.resp.set(chal.Token, ka)
+		if _, err := c.Accept(ctx, chal); err != nil {
+			e.t.Fatal(err)
+		}
+		if _, err := c.WaitAuthorization(ctx, u); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	o, err = c.WaitOrder(ctx, o.URI)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return o
+}
+
+func csrFor(t *testing.T, names ...string) []byte {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: names}, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+func TestFullFlowWithXCryptoACME(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	o := e.authorize(c, "a.test", "b.test")
+	if o.Status != xacme.StatusReady {
+		t.Fatalf("order status %q, want ready", o.Status)
+	}
+	ders, certURL, err := c.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "a.test", "b.test"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if certURL == "" || len(ders) != 2 {
+		t.Fatalf("cert URL %q, chain of %d", certURL, len(ders))
+	}
+	leaf, _ := x509.ParseCertificate(ders[0])
+	inter, _ := x509.ParseCertificate(ders[1])
+	roots, inters := x509.NewCertPool(), x509.NewCertPool()
+	roots.AddCert(e.ca.Roots()[0])
+	inters.AddCert(inter)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inters, DNSName: "b.test"}); err != nil {
+		t.Fatalf("issued chain does not verify: %v", err)
+	}
+	if got := leaf.NotAfter.Sub(leaf.NotBefore); got != lifetime {
+		t.Errorf("lifetime %v, want %v", got, lifetime)
+	}
+	if again, err := c.FetchCert(context.Background(), certURL, true); err != nil || !bytes.Equal(again[0], ders[0]) {
+		t.Errorf("certificate download: %v", err)
+	}
+	// Registering again returns the same account.
+	if _, err := c.Register(context.Background(), &xacme.Account{}, xacme.AcceptTOS); !errors.Is(err, xacme.ErrAccountAlreadyExists) {
+		t.Errorf("second Register: %v, want ErrAccountAlreadyExists", err)
+	}
+	// Revocation by the ordering account.
+	if err := c.RevokeCert(context.Background(), nil, ders[0], xacme.CRLReasonKeyCompromise); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	// x/crypto/acme turns alreadyRevoked into success, so check the
+	// server's answer with a raw request signed by the same account.
+	acct, err := c.GetReg(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := &raw{e: e, key: c.Key, kid: acct.URI}
+	_, m, _ := rr.post(e.srv.URL+"/acme/revoke-cert", rr.nonce(), nil,
+		[]byte(`{"certificate":"`+base64.RawURLEncoding.EncodeToString(ders[0])+`"}`))
+	wantProblem(t, m, "alreadyRevoked")
+	// ARI: unauthenticated GET, window inside the validity.
+	resp, err := http.Get(e.srv.URL + "/acme/renewal-info/" + ca.CertID(leaf))
+	if err != nil || resp.StatusCode != 200 || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("renewal-info: %v %v", err, resp)
+	}
+	var ri struct {
+		W struct{ Start, End time.Time } `json:"suggestedWindow"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&ri)
+	_ = resp.Body.Close()
+	if !ri.W.Start.After(leaf.NotBefore) || !ri.W.End.Before(leaf.NotAfter) || !ri.W.Start.Before(ri.W.End) {
+		t.Errorf("window %+v outside the validity", ri.W)
+	}
+}
+
+// raw sends hand-signed JWS requests, for the paths a well-behaved client
+// never takes.
+type raw struct {
+	e   *env
+	key crypto.Signer
+	kid string
+}
+
+func (r *raw) nonce() string {
+	resp, err := http.Head(r.e.srv.URL + "/acme/new-nonce")
+	if err != nil {
+		r.e.t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.Header.Get("Replay-Nonce")
+}
+
+func (r *raw) post(url, nonce string, hdr map[string]any, payload []byte) (int, map[string]any, http.Header) {
+	r.e.t.Helper()
+	h := map[string]any{"alg": "ES256", "nonce": nonce, "url": url}
+	if r.kid != "" {
+		h["kid"] = r.kid
+	} else {
+		jwk, _ := jose.MarshalJWK(r.key.Public())
+		h["jwk"] = jwk
+	}
+	for k, v := range hdr {
+		if v == nil {
+			delete(h, k)
+		} else {
+			h[k] = v
+		}
+	}
+	ph, _ := json.Marshal(h)
+	b64 := base64.RawURLEncoding
+	p, pl := b64.EncodeToString(ph), b64.EncodeToString(payload)
+	d := sha256.Sum256([]byte(p + "." + pl))
+	rr, ss, _ := ecdsa.Sign(rand.Reader, r.key.(*ecdsa.PrivateKey), d[:])
+	sig := append(rr.FillBytes(make([]byte, 32)), ss.FillBytes(make([]byte, 32))...)
+	body, _ := json.Marshal(map[string]string{"protected": p, "payload": pl, "signature": b64.EncodeToString(sig)})
+	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/jose+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.e.t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var m map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&m)
+	return resp.StatusCode, m, resp.Header
+}
+
+func wantProblem(t *testing.T, m map[string]any, want string) {
+	t.Helper()
+	if got, _ := m["type"].(string); got != "urn:ietf:params:acme:error:"+want {
+		t.Errorf("problem type %q, want %s (%v)", got, want, m["detail"])
+	}
+}
+
+// Review Focus 1.
+func TestJWSRejections(t *testing.T) {
+	e := newEnv(t)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	r := &raw{e: e, key: k}
+	newAcct := e.srv.URL + "/acme/new-account"
+	n := r.nonce()
+	code, _, hdr := r.post(newAcct, n, nil, []byte(`{"termsOfServiceAgreed":true}`))
+	if code != 201 || hdr.Get("Location") == "" {
+		t.Fatalf("new-account: %d", code)
+	}
+	r.kid = hdr.Get("Location")
+
+	// Replayed nonce.
+	code, m, hdr := r.post(e.srv.URL+"/acme/new-order", n, nil, []byte(`{"identifiers":[{"type":"dns","value":"a.test"}]}`))
+	if code != 400 || hdr.Get("Replay-Nonce") == "" {
+		t.Errorf("replayed nonce: %d, nonce %q", code, hdr.Get("Replay-Nonce"))
+	}
+	wantProblem(t, m, "badNonce")
+
+	// url header for another endpoint.
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), map[string]any{"url": e.srv.URL + "/acme/revoke-cert"}, []byte(`{}`))
+	wantProblem(t, m, "unauthorized")
+
+	// jwk on an endpoint that needs kid.
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), map[string]any{"kid": nil, "jwk": json.RawMessage(`{"kty":"EC"}`)}, []byte(`{}`))
+	wantProblem(t, m, "malformed")
+
+	// kid on new-account.
+	_, m, _ = r.post(newAcct, r.nonce(), nil, []byte(`{}`))
+	wantProblem(t, m, "malformed")
+
+	// Unknown account.
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), map[string]any{"kid": e.srv.URL + "/acme/acct/nope"}, []byte(`{}`))
+	wantProblem(t, m, "accountDoesNotExist")
+
+	// Finalize before the order is ready.
+	code, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"a.test"}]}`))
+	if code != 201 {
+		t.Fatalf("new-order: %d %v", code, m)
+	}
+	fin, _ := m["finalize"].(string)
+	csr := base64.RawURLEncoding.EncodeToString(csrFor(t, "a.test"))
+	_, m, _ = r.post(fin, r.nonce(), nil, []byte(`{"csr":"`+csr+`"}`))
+	wantProblem(t, m, "orderNotReady")
+
+	// Wildcards cannot be proven with http-01.
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"*.a.test"}]}`))
+	wantProblem(t, m, "rejectedIdentifier")
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"ip","value":"10.0.0.1"}]}`))
+	wantProblem(t, m, "unsupportedIdentifier")
+}
+
+func TestBadCSRRejected(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	o := e.authorize(c, "a.test")
+	_, _, err := c.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "a.test", "evil.test"), true)
+	if err == nil || !strings.Contains(err.Error(), "badCSR") {
+		t.Fatalf("extra name in the CSR: %v, want badCSR", err)
+	}
+}
+
+// Review Focus 4.
+func TestHTTP01Failures(t *testing.T) {
+	cases := map[string]http.HandlerFunc{
+		"wrong body":    func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "nope") },
+		"404":           http.NotFound,
+		"2 MB body":     func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(make([]byte, 2<<20)) },
+		"redirect loop": func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, r.URL.Path, http.StatusFound) },
+	}
+	for name, h := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.resp.handler = h
+			c := e.client()
+			ctx := context.Background()
+			if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
+				t.Fatal(err)
+			}
+			o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("a.test"))
+			z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+			for _, ch := range z.Challenges {
+				if ch.Type == "http-01" {
+					if _, err := c.Accept(ctx, ch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if _, err := c.WaitAuthorization(wctx, o.AuthzURLs[0]); err == nil {
+				t.Fatal("authorization must fail")
+			}
+			if got, _ := c.GetOrder(ctx, o.URI); got.Status != xacme.StatusInvalid {
+				t.Errorf("order status %q, want invalid", got.Status)
+			}
+		})
+	}
+}
+
+func TestDirectoryAndNonce(t *testing.T) {
+	e := newEnv(t)
+	resp, err := http.Get(e.srv.URL + "/directory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&d)
+	_ = resp.Body.Close()
+	for _, k := range []string{"newNonce", "newAccount", "newOrder", "revokeCert", "renewalInfo"} {
+		if _, ok := d[k]; !ok {
+			t.Errorf("directory lacks %s", k)
+		}
+	}
+	a, b := (&raw{e: e}).nonce(), (&raw{e: e}).nonce()
+	if a == "" || a == b {
+		t.Errorf("nonces must be fresh: %q %q", a, b)
+	}
+}
