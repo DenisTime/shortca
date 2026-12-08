@@ -19,11 +19,11 @@ func TestAccountsAndOrdersPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, existed, err := s.CreateAccount("tp-1", json.RawMessage(`{"kty":"EC"}`), []string{"mailto:a@example.test"}, now)
+	a, existed, err := s.CreateAccount("tp-1", json.RawMessage(`{"kty":"EC"}`), []string{"mailto:a@example.test"}, "", now)
 	if err != nil || existed || a.ID == "" {
 		t.Fatalf("create: %+v %v %v", a, existed, err)
 	}
-	if again, existed, _ := s.CreateAccount("tp-1", nil, nil, now); !existed || again.ID != a.ID {
+	if again, existed, _ := s.CreateAccount("tp-1", nil, nil, "", now); !existed || again.ID != a.ID {
 		t.Fatal("the same key must map to the same account")
 	}
 	o, _ := s.NewOrder(Order{AccountID: a.ID, Identifiers: []string{"a.test"}, Status: StatusPending, Expires: now.Add(time.Hour)})
@@ -122,7 +122,7 @@ func TestConcurrentAccountCreation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			a, existed, err := s.CreateAccount("same-key", nil, nil, now)
+			a, existed, err := s.CreateAccount("same-key", nil, nil, "", now)
 			if err == nil && !existed {
 				created <- a.ID
 			}
@@ -208,7 +208,7 @@ func TestCountsAndAccountFiles(t *testing.T) {
 	}
 	_, _ = s.NewAuthz(Authz{AccountID: "a", Expires: now.Add(time.Hour)})
 	for range 3 {
-		if _, _, err := s.CreateAccount(NewID(), nil, nil, now); err != nil {
+		if _, _, err := s.CreateAccount(NewID(), nil, nil, "", now); err != nil {
 			t.Fatal(err)
 		}
 	}

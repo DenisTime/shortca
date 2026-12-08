@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -43,6 +44,8 @@ Serve flags:
   --lifetime 24h           certificate lifetime
   --max-lifetime 168h      the longest notAfter a client may ask for
   --http01-address H:P     send every HTTP-01 check to this address (test clusters)
+  --eab-keys FILE          External Account Binding keys, "kid base64url-key" per line
+  --require-eab            registering needs an External Account Binding
 
 The ACME directory is <base-url>/directory. Clients must trust the root ("shortca root").
 `
@@ -92,11 +95,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	lifetime := fs.Duration("lifetime", 24*time.Hour, "")
 	maxLifetime := fs.Duration("max-lifetime", 7*24*time.Hour, "")
 	http01 := fs.String("http01-address", "", "")
+	eabFile := fs.String("eab-keys", "", "")
+	requireEAB := fs.Bool("require-eab", false, "")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 1
 	}
 	if *lifetime <= 0 || *maxLifetime < *lifetime {
 		return fail(errors.New("--lifetime must be positive and at most --max-lifetime"))
+	}
+	var eabKeys map[string][]byte
+	if *eabFile != "" {
+		var err error
+		if eabKeys, err = loadEABKeys(*eabFile); err != nil {
+			return fail(fmt.Errorf("--eab-keys: %w", err))
+		}
+	}
+	if *requireEAB && len(eabKeys) == 0 {
+		return fail(errors.New("--require-eab needs --eab-keys with at least one key"))
 	}
 	names := strings.Split(*tlsNames, ",")
 	_, port, err := net.SplitHostPort(*listen)
@@ -121,7 +136,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
-		HTTP01Address: *http01, Logger: logger})
+		HTTP01Address: *http01, Logger: logger, EABKeys: eabKeys, RequireEAB: *requireEAB})
 	defer srv.Close()
 
 	mux := http.NewServeMux()
@@ -201,4 +216,37 @@ func (r *certRotator) fallback(err error) (*tls.Certificate, error) {
 		return r.cur, nil
 	}
 	return nil, err
+}
+
+// loadEABKeys reads External Account Binding keys: one "kid base64url-key"
+// per line; blank lines and lines starting with # are ignored. Keys are at
+// least 16 bytes (HMAC keys shorter than that are guessable).
+func loadEABKeys(path string) (map[string][]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string][]byte{}
+	for i, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			return nil, fmt.Errorf("%s:%d: want \"kid base64url-key\"", path, i+1)
+		}
+		key, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimRight(f[1], "="))
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: key is not base64url: %w", path, i+1, err)
+		}
+		if len(key) < 16 {
+			return nil, fmt.Errorf("%s:%d: key of %d bytes is too short (at least 16)", path, i+1, len(key))
+		}
+		if _, dup := keys[f[0]]; dup {
+			return nil, fmt.Errorf("%s:%d: key ID %q appears twice", path, i+1, f[0])
+		}
+		keys[f[0]] = key
+	}
+	return keys, nil
 }

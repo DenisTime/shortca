@@ -32,8 +32,9 @@ func (s *Server) accountJSON(a store.Account) map[string]any {
 
 func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request) *problem {
 	var p struct {
-		Contact            []string `json:"contact"`
-		OnlyReturnExisting bool     `json:"onlyReturnExisting"`
+		Contact                []string        `json:"contact"`
+		OnlyReturnExisting     bool            `json:"onlyReturnExisting"`
+		ExternalAccountBinding json.RawMessage `json:"externalAccountBinding"`
 	}
 	if pr := decode(req, &p); pr != nil {
 		return pr
@@ -54,10 +55,26 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 		writeJSON(w, http.StatusOK, s.accountJSON(a))
 		return nil
 	}
-	if _, ok := s.st.AccountByThumbprint(tp); !ok && s.st.Counts().Accounts >= s.o.MaxAccounts {
+	eabKID := ""
+	if a, ok := s.st.AccountByThumbprint(tp); ok { // an existing key finds its account; no binding needed
+		w.Header().Set("Location", s.url(pathAccount+a.ID))
+		writeJSON(w, http.StatusOK, s.accountJSON(a))
+		return nil
+	}
+	switch {
+	case len(p.ExternalAccountBinding) > 0:
+		kid, err := verifyEAB(p.ExternalAccountBinding, req.jws.Header.JWK, s.url(pathNewAccount), s.o.EABKeys)
+		if err != nil {
+			return newProblem(http.StatusUnauthorized, "unauthorized", "%v", err)
+		}
+		eabKID = kid
+	case s.o.RequireEAB:
+		return newProblem(http.StatusUnauthorized, "externalAccountRequired", "this CA requires an external account binding to register")
+	}
+	if s.st.Counts().Accounts >= s.o.MaxAccounts {
 		return rateLimited(w, "the CA has reached its limit of %d accounts", s.o.MaxAccounts)
 	}
-	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, s.o.Now())
+	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, eabKID, s.o.Now())
 	if err != nil {
 		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
 	}

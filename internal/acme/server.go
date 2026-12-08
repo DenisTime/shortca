@@ -41,6 +41,11 @@ type Options struct {
 	MaxTotalAuthzs      int // default 50,000
 	MaxAccounts         int // default 10,000
 	MaxValidations      int // HTTP-01 checks in flight at once (default 64)
+
+	// External Account Binding (RFC 8555 §7.3.4): HMAC keys by key ID,
+	// issued by the CA's operator. With RequireEAB, registering needs one.
+	EABKeys    map[string][]byte
+	RequireEAB bool
 }
 
 // Server handles ACME requests.
@@ -217,7 +222,7 @@ func (s *Server) directory(w http.ResponseWriter, r *http.Request) {
 		"revokeCert":  s.url(pathRevoke),
 		"renewalInfo": s.url(pathRenewalInfo),
 		"meta": map[string]any{
-			"externalAccountRequired": false,
+			"externalAccountRequired": s.o.RequireEAB,
 			"website":                 "https://github.com/DenisTime/shortca",
 		},
 	})

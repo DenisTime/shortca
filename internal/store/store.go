@@ -40,6 +40,7 @@ type Account struct {
 	Contact    []string        `json:"contact,omitempty"`
 	Status     string          `json:"status"`
 	CreatedAt  time.Time       `json:"created_at"`
+	EABKeyID   string          `json:"eab_kid,omitempty"` // the External Account Binding it registered with
 }
 
 // Order is an ACME order.
@@ -217,13 +218,13 @@ func NewID() string {
 
 // CreateAccount returns the account for a key thumbprint, creating and
 // persisting it if needed; existed reports whether it was already there.
-func (s *Store) CreateAccount(thumbprint string, jwk json.RawMessage, contact []string, now time.Time) (Account, bool, error) {
+func (s *Store) CreateAccount(thumbprint string, jwk json.RawMessage, contact []string, eabKID string, now time.Time) (Account, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id, ok := s.byThumb[thumbprint]; ok {
 		return *s.accounts[id], true, nil
 	}
-	a := &Account{ID: NewID(), Thumbprint: thumbprint, JWK: jwk, Contact: contact, Status: StatusValid, CreatedAt: now}
+	a := &Account{ID: NewID(), Thumbprint: thumbprint, JWK: jwk, Contact: contact, Status: StatusValid, CreatedAt: now, EABKeyID: eabKID}
 	if err := s.saveAccountLocked(a); err != nil {
 		return Account{}, false, err
 	}

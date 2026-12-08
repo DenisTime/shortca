@@ -8,12 +8,15 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -159,5 +162,29 @@ func TestServerCertRotates(t *testing.T) {
 	next, err := r.GetCertificate(nil)
 	if err != nil || next == first {
 		t.Fatalf("at 3/4 of its lifetime the server certificate must be renewed: %v", err)
+	}
+}
+
+func TestLoadEABKeys(t *testing.T) {
+	dir := t.TempDir()
+	write := func(s string) string {
+		p := filepath.Join(dir, fmt.Sprintf("k%d", len(s)))
+		_ = os.WriteFile(p, []byte(s), 0o600)
+		return p
+	}
+	key := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	keys, err := loadEABKeys(write("# teams\n\nteam-a " + key + "\nteam-b " + key + "\n"))
+	if err != nil || len(keys) != 2 || string(keys["team-a"]) != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("keys = %v, %v", keys, err)
+	}
+	for name, content := range map[string]string{
+		"duplicate kid": "team-a " + key + "\nteam-a " + key + "\n",
+		"short key":     "team-a " + base64.RawURLEncoding.EncodeToString([]byte("short")) + "\n",
+		"no key":        "team-a\n",
+		"bad base64":    "team-a ***\n",
+	} {
+		if _, err := loadEABKeys(write(content)); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
 	}
 }
