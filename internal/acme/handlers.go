@@ -397,7 +397,11 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 		back()
 		return newProblem(http.StatusBadRequest, "badCSR", "%v", err)
 	}
-	notBefore := s.o.Now().Add(-time.Minute).Truncate(time.Second)
+	// Backdate a little for client clock skew, but scale it with the
+	// lifetime: a fixed minute would make a 10-second certificate expire
+	// before it is issued (the chaos test caught exactly that).
+	skew := min(time.Minute, s.o.Lifetime/10)
+	notBefore := s.o.Now().Add(-skew).Truncate(time.Second)
 	if !o.NotBefore.IsZero() {
 		notBefore = o.NotBefore
 	}
