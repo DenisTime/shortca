@@ -506,3 +506,22 @@ func TestAccountCreationRateLimited(t *testing.T) {
 		t.Fatalf("an existing key must find its account despite the limit: %d %v", code, m)
 	}
 }
+
+// Review Focus 5: a pruned certificate is a 404, not a 500.
+func TestPrunedCertificateIs404(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	o := e.authorize(c, "a.test")
+	_, certURL, err := c.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "a.test"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.acme.st.PruneCerts(time.Now().Add(30 * 24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.FetchCert(context.Background(), certURL, true)
+	var ae *xacme.Error
+	if !errors.As(err, &ae) || ae.StatusCode != http.StatusNotFound {
+		t.Fatalf("download after pruning: %v, want 404", err)
+	}
+}

@@ -43,6 +43,10 @@ type Options struct {
 	MaxValidations      int // HTTP-01 checks in flight at once (default 64)
 	AccountsPerMinute   int // new accounts, all clients together (default 60)
 
+	// CertRetention is how long an issued certificate is kept after it
+	// expires (default 30 days).
+	CertRetention time.Duration
+
 	// External Account Binding (RFC 8555 §7.3.4): HMAC keys by key ID,
 	// issued by the CA's operator. With RequireEAB, registering needs one.
 	EABKeys    map[string][]byte
@@ -84,6 +88,9 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 		if *l.v <= 0 {
 			*l.v = l.def
 		}
+	}
+	if o.CertRetention <= 0 {
+		o.CertRetention = 30 * 24 * time.Hour
 	}
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -161,6 +168,11 @@ func (s *Server) sweep() {
 			now := s.o.Now()
 			s.st.Sweep(now)
 			s.nonces.purge()
+			if n, err := s.st.PruneCerts(now.Add(-s.o.CertRetention)); err != nil {
+				s.o.Logger.Error("pruning certificates", "err", err)
+			} else if n > 0 {
+				s.o.Logger.Info("pruned expired certificates", "count", n)
+			}
 			if rotated, err := s.ca.Rotate(now); err != nil {
 				s.o.Logger.Error("intermediate rotation", "err", err)
 			} else if rotated {

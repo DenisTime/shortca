@@ -51,6 +51,7 @@ Serve flags:
   --eab-keys FILE          External Account Binding keys, "kid base64url-key" per line
   --require-eab            registering needs an External Account Binding
   --accounts-per-minute 60 new accounts per minute, all clients together
+  --cert-retention 720h    keep issued certificates this long after they expire
 
 The ACME directory is <base-url>/directory. Clients must trust the root ("shortca root").
 `
@@ -103,6 +104,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	eabFile := fs.String("eab-keys", "", "")
 	requireEAB := fs.Bool("require-eab", false, "")
 	accountsPerMinute := fs.Int("accounts-per-minute", 60, "")
+	retention := fs.Duration("cert-retention", 30*24*time.Hour, "")
 	tlsCert := fs.String("tls-cert", "", "")
 	tlsKey := fs.String("tls-key", "", "")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -153,7 +155,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
 		HTTP01Address: *http01, Logger: logger, EABKeys: eabKeys, RequireEAB: *requireEAB,
-		AccountsPerMinute: *accountsPerMinute})
+		AccountsPerMinute: *accountsPerMinute, CertRetention: *retention})
 	defer srv.Close()
 
 	mux := http.NewServeMux()

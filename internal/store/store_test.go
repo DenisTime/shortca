@@ -77,7 +77,7 @@ func TestAuthorizationsPersist(t *testing.T) {
 func TestCertificatesPersist(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)
-	if err := s.PutCert("0abc", "acct-1", []byte("PEM CHAIN")); err != nil {
+	if err := s.PutCert("0abc", "acct-1", []byte("PEM CHAIN"), now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	s2, _ := Open(dir)
@@ -138,7 +138,7 @@ func TestConcurrentAccountCreation(t *testing.T) {
 func TestRevocationPersists(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := Open(dir)
-	_ = s.PutCert("0abc", "acct-1", []byte("PEM"))
+	_ = s.PutCert("0abc", "acct-1", []byte("PEM"), now.Add(time.Hour))
 	if already, err := s.MarkRevoked("0abc"); err != nil || already {
 		t.Fatalf("first revoke: %v %v", already, err)
 	}
@@ -245,5 +245,39 @@ func TestFailedSaveDoesNotChangeMemoryAndTempCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "orders", ".tmp-123")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a leftover temp file must be removed at open")
+	}
+}
+
+// Certificates are pruned by an expiry index: pruning touches only what it
+// deletes. A certificate still inside the retention is kept, and one stored
+// without an index entry (from before the index existed) is never touched.
+func TestPruneCerts(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	base := time.Date(2026, 12, 9, 10, 30, 0, 0, time.UTC)
+	t1, t2, t3 := base, base.Add(5*time.Hour), base.Add(10*time.Hour)
+	for serial, na := range map[string]time.Time{"01": t1, "02": t2, "03": t3} {
+		if err := s.PutCert(serial, "acct", []byte("pem "+serial), na); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy, _ := json.Marshal(map[string]any{"account": "acct", "pem": []byte("old")})
+	_ = os.WriteFile(filepath.Join(dir, "certs", "0a.json"), legacy, 0o600)
+
+	n, err := s.PruneCerts(t2.Add(time.Hour))
+	if err != nil || n != 2 {
+		t.Fatalf("pruned %d (%v), want 2", n, err)
+	}
+	for serial, want := range map[string]bool{"01": false, "02": false, "03": true, "0a": true} {
+		if _, ok := s.Cert(serial); ok != want {
+			t.Errorf("cert %s present = %v, want %v", serial, ok, want)
+		}
+	}
+	hours, _ := os.ReadDir(filepath.Join(dir, "certs", "by-expiry"))
+	if len(hours) != 1 {
+		t.Errorf("%d index hour directories left, want only the third's", len(hours))
+	}
+	if n, _ := s.PruneCerts(t2.Add(time.Hour)); n != 0 {
+		t.Errorf("a second prune deleted %d", n)
 	}
 }

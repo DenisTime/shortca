@@ -591,7 +591,7 @@ func (s *Server) issue(orderID string) *problem {
 	for _, c := range chain {
 		_ = pem.Encode(&pemChain, &pem.Block{Type: "CERTIFICATE", Bytes: c})
 	}
-	if err := s.st.PutCert(serial, o.AccountID, pemChain.Bytes()); err != nil {
+	if err := s.st.PutCert(serial, o.AccountID, pemChain.Bytes(), leaf.NotAfter); err != nil {
 		back()
 		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
 	}

@@ -502,21 +502,31 @@ func (s *Store) Sweep(now time.Time) {
 var serialRE = regexp.MustCompile(`^[0-9a-f]{1,64}$`)
 
 type certFile struct {
-	Account string `json:"account"`
-	PEM     []byte `json:"pem"`
-	Revoked bool   `json:"revoked,omitempty"`
+	Account  string    `json:"account"`
+	PEM      []byte    `json:"pem"`
+	Revoked  bool      `json:"revoked,omitempty"`
+	NotAfter time.Time `json:"not_after,omitzero"`
 }
 
 // PutCert persists an issued certificate chain under its hex serial.
-func (s *Store) PutCert(serial, accountID string, pemChain []byte) error {
+func (s *Store) PutCert(serial, accountID string, pemChain []byte, notAfter time.Time) error {
 	if !serialRE.MatchString(serial) {
 		return fmt.Errorf("bad serial %q", serial)
 	}
-	b, err := json.Marshal(certFile{Account: accountID, PEM: pemChain})
+	b, err := json.Marshal(certFile{Account: accountID, PEM: pemChain, NotAfter: notAfter})
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.dir, "certs", serial+".json"), b)
+	if err := writeAtomic(filepath.Join(s.dir, "certs", serial+".json"), b); err != nil {
+		return err
+	}
+	// The index entry comes second: a crash between the two leaves a
+	// certificate that is never pruned, never an entry without a file.
+	hour := filepath.Join(s.dir, "certs", "by-expiry", notAfter.UTC().Format(expiryHour))
+	if err := os.MkdirAll(hour, 0o700); err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(hour, serial), nil)
 }
 
 // CertRecord is an issued certificate as stored.
@@ -598,4 +608,49 @@ func syncDir(dir string) error {
 	}
 	defer func() { _ = d.Close() }()
 	return d.Sync()
+}
+
+// expiryHour names an index directory: the UTC hour a certificate expires in.
+const expiryHour = "2006010215"
+
+// PruneCerts deletes the certificates that expired before before, using
+// the expiry index (certs/by-expiry/<hour>/<serial>), so it touches only
+// what it deletes. An hour directory goes only once its whole hour is
+// before before. A certificate stored without an index entry is kept.
+func (s *Store) PruneCerts(before time.Time) (int, error) {
+	idx := filepath.Join(s.dir, "certs", "by-expiry")
+	hours, err := os.ReadDir(idx)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, h := range hours {
+		t, err := time.Parse(expiryHour, h.Name())
+		if err != nil || t.Add(time.Hour).After(before) {
+			continue
+		}
+		serials, err := os.ReadDir(filepath.Join(idx, h.Name()))
+		if err != nil {
+			return n, err
+		}
+		for _, e := range serials {
+			if !serialRE.MatchString(e.Name()) {
+				continue
+			}
+			err := os.Remove(filepath.Join(s.dir, "certs", e.Name()+".json"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return n, err
+			}
+			if err == nil {
+				n++
+			}
+		}
+		if err := os.RemoveAll(filepath.Join(idx, h.Name())); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
