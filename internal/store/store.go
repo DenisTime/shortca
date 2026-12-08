@@ -154,7 +154,7 @@ func (s *Store) saveAccountsLocked() error {
 	for _, a := range s.accounts {
 		list = append(list, a)
 	}
-	b, err := json.MarshalIndent(list, "", "  ")
+	b, err := json.Marshal(list) // not MarshalIndent: it would reformat the stored JWKs
 	if err != nil {
 		return err
 	}
