@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -39,7 +40,10 @@ Usage:
 Serve flags:
   --state DIR              CA keys, accounts and certificates (default ./shortca-state)
   --listen ADDR            default :14000
-  --tls-names NAMES        names for the server's own TLS certificate (default localhost)
+  --tls-names NAMES        names for the server's own TLS certificate (default localhost);
+                           it is issued by shortca's own CA and renewed in place
+  --tls-cert FILE          serve this certificate instead (with --tls-key), reloaded when it changes
+  --tls-key FILE
   --base-url URL           how clients reach the server (default https://<first tls name>:<port>)
   --lifetime 24h           certificate lifetime
   --max-lifetime 168h      the longest notAfter a client may ask for
@@ -99,11 +103,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	eabFile := fs.String("eab-keys", "", "")
 	requireEAB := fs.Bool("require-eab", false, "")
 	accountsPerMinute := fs.Int("accounts-per-minute", 60, "")
+	tlsCert := fs.String("tls-cert", "", "")
+	tlsKey := fs.String("tls-key", "", "")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 1
 	}
 	if *lifetime <= 0 || *maxLifetime < *lifetime {
 		return fail(errors.New("--lifetime must be positive and at most --max-lifetime"))
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return fail(errors.New("--tls-cert and --tls-key go together"))
 	}
 	var eabKeys map[string][]byte
 	if *eabFile != "" {
@@ -133,8 +142,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	rot := &certRotator{ca: c, names: names, now: time.Now}
-	if _, err := rot.GetCertificate(nil); err != nil { // fail at start, not at the first handshake
+	var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	if *tlsCert != "" {
+		getCert = (&fileCert{certPath: *tlsCert, keyPath: *tlsKey, now: time.Now}).GetCertificate
+	} else {
+		getCert = (&certRotator{ca: c, names: names, now: time.Now}).GetCertificate
+	}
+	if _, err := getCert(nil); err != nil { // fail at start, not at the first handshake
 		return fail(err)
 	}
 	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
@@ -148,7 +162,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	hs := &http.Server{
 		Addr: *listen, Handler: mux,
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		TLSConfig: &tls.Config{GetCertificate: rot.GetCertificate, MinVersion: tls.VersionTLS12},
+		TLSConfig: &tls.Config{GetCertificate: getCert, MinVersion: tls.VersionTLS12},
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServeTLS("", "") }()
@@ -252,4 +266,54 @@ func loadEABKeys(path string) (map[string][]byte, error) {
 		keys[f[0]] = key
 	}
 	return keys, nil
+}
+
+// fileCert serves a certificate managed outside shortca (cert-manager
+// writing a Secret, for example). The files are read again at most every
+// 30 seconds and reloaded when their content changed; a pair that does not
+// load (a write in progress, a mistake) leaves the last good one serving.
+// Content, not modification time: two writes in one clock tick share an
+// mtime.
+type fileCert struct {
+	certPath, keyPath string
+	now               func() time.Time
+
+	mu       sync.Mutex
+	cur      *tls.Certificate
+	loaded   []byte // cert and key bytes of cur
+	lastRead time.Time
+}
+
+const fileCertRecheck = 30 * time.Second
+
+func (f *fileCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	if f.cur != nil && now.Sub(f.lastRead) < fileCertRecheck {
+		return f.cur, nil
+	}
+	f.lastRead = now
+	certPEM, err1 := os.ReadFile(f.certPath)
+	keyPEM, err2 := os.ReadFile(f.keyPath)
+	if err := errors.Join(err1, err2); err != nil {
+		return f.keep(err)
+	}
+	both := append(append([]byte{}, certPEM...), keyPEM...)
+	if f.cur != nil && bytes.Equal(both, f.loaded) {
+		return f.cur, nil
+	}
+	c, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return f.keep(err)
+	}
+	f.cur, f.loaded = &c, both
+	return f.cur, nil
+}
+
+func (f *fileCert) keep(err error) (*tls.Certificate, error) {
+	if f.cur != nil {
+		return f.cur, nil
+	}
+	return nil, fmt.Errorf("TLS certificate: %w", err)
 }

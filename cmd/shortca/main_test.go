@@ -8,10 +8,13 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -186,5 +189,64 @@ func TestLoadEABKeys(t *testing.T) {
 		if _, err := loadEABKeys(write(content)); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
+	}
+}
+
+// writePair writes a self-signed certificate and key for cn.
+func writePair(t *testing.T, certPath, keyPath, cn string) {
+	t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: cn}, DNSNames: []string{cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, _ := x509.MarshalPKCS8PrivateKey(k)
+	_ = os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	_ = os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
+}
+
+func servedCN(t *testing.T, c *tls.Certificate) string {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(c.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return leaf.Subject.CommonName
+}
+
+// An externally managed certificate (cert-manager writing a Secret, say)
+// is picked up when its files change, without a restart; a broken write
+// keeps the last good pair serving.
+func TestFileCertReloads(t *testing.T) {
+	dir := t.TempDir()
+	cp, kp := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	writePair(t, cp, kp, "one.test")
+	now := time.Now()
+	fc := &fileCert{certPath: cp, keyPath: kp, now: func() time.Time { return now }}
+	c, err := fc.GetCertificate(nil)
+	if err != nil || servedCN(t, c) != "one.test" {
+		t.Fatalf("first load: %v", err)
+	}
+	writePair(t, cp, kp, "two.test")
+	if c, _ := fc.GetCertificate(nil); servedCN(t, c) != "one.test" {
+		t.Error("files are checked at most every 30 seconds")
+	}
+	now = now.Add(31 * time.Second)
+	if c, err := fc.GetCertificate(nil); err != nil || servedCN(t, c) != "two.test" {
+		t.Fatalf("after the files changed: %v", err)
+	}
+	_ = os.WriteFile(cp, []byte("garbage"), 0o600)
+	now = now.Add(31 * time.Second)
+	if c, err := fc.GetCertificate(nil); err != nil || servedCN(t, c) != "two.test" {
+		t.Fatalf("a broken write must keep the last good pair: %v", err)
+	}
+}
+
+func TestTLSFlagsGoTogether(t *testing.T) {
+	var stderr bytes.Buffer
+	if code := run(context.Background(), []string{"serve", "--state", t.TempDir(), "--tls-cert", "x.crt"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--tls-key") {
+		t.Fatalf("--tls-cert alone: exit %d, %q", code, stderr.String())
 	}
 }
