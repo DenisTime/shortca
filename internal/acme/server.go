@@ -41,6 +41,7 @@ type Options struct {
 	MaxTotalAuthzs      int // default 50,000
 	MaxAccounts         int // default 10,000
 	MaxValidations      int // HTTP-01 checks in flight at once (default 64)
+	AccountsPerMinute   int // new accounts, all clients together (default 60)
 
 	// External Account Binding (RFC 8555 §7.3.4): HMAC keys by key ID,
 	// issued by the CA's operator. With RequireEAB, registering needs one.
@@ -50,15 +51,16 @@ type Options struct {
 
 // Server handles ACME requests.
 type Server struct {
-	ca     *ca.CA
-	st     *store.Store
-	o      Options
-	mux    *http.ServeMux
-	nonces *nonces
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	sem    chan struct{} // bounds concurrent validations
+	ca          *ca.CA
+	st          *store.Store
+	o           Options
+	mux         *http.ServeMux
+	nonces      *nonces
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	sem         chan struct{} // bounds concurrent validations
+	newAccounts bucket
 
 	validateTimeout time.Duration
 }
@@ -78,7 +80,7 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 		v   *int
 		def int
 	}{{&o.MaxOrdersPerAccount, 300}, {&o.MaxTotalOrders, 10_000}, {&o.MaxTotalAuthzs, 50_000},
-		{&o.MaxAccounts, 10_000}, {&o.MaxValidations, 64}} {
+		{&o.MaxAccounts, 10_000}, {&o.MaxValidations, 64}, {&o.AccountsPerMinute, 60}} {
 		if *l.v <= 0 {
 			*l.v = l.def
 		}

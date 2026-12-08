@@ -46,6 +46,7 @@ Serve flags:
   --http01-address H:P     send every HTTP-01 check to this address (test clusters)
   --eab-keys FILE          External Account Binding keys, "kid base64url-key" per line
   --require-eab            registering needs an External Account Binding
+  --accounts-per-minute 60 new accounts per minute, all clients together
 
 The ACME directory is <base-url>/directory. Clients must trust the root ("shortca root").
 `
@@ -97,6 +98,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	http01 := fs.String("http01-address", "", "")
 	eabFile := fs.String("eab-keys", "", "")
 	requireEAB := fs.Bool("require-eab", false, "")
+	accountsPerMinute := fs.Int("accounts-per-minute", 60, "")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 1
 	}
@@ -136,7 +138,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
-		HTTP01Address: *http01, Logger: logger, EABKeys: eabKeys, RequireEAB: *requireEAB})
+		HTTP01Address: *http01, Logger: logger, EABKeys: eabKeys, RequireEAB: *requireEAB,
+		AccountsPerMinute: *accountsPerMinute})
 	defer srv.Close()
 
 	mux := http.NewServeMux()

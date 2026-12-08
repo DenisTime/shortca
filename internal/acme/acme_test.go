@@ -478,3 +478,31 @@ func TestGlobalLimits(t *testing.T) {
 	_, m, _ = r3.post(e.srv.URL+"/acme/new-account", r3.nonce(), nil, []byte(`{"termsOfServiceAgreed":true}`))
 	wantProblem(t, m, "rateLimited")
 }
+
+// New accounts are rate limited (a global token bucket) besides the cap;
+// an existing key finding its account is not.
+func TestAccountCreationRateLimited(t *testing.T) {
+	e := newEnv(t)
+	e.acme.o.AccountsPerMinute = 2
+	var first *raw
+	for i := range 3 {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		r := &raw{e: e, key: k}
+		code, m, hdr := r.post(e.srv.URL+"/acme/new-account", r.nonce(), nil, []byte(`{"termsOfServiceAgreed":true}`))
+		switch {
+		case i < 2 && code != http.StatusCreated:
+			t.Fatalf("account %d: %d %v", i, code, m)
+		case i == 2:
+			wantProblem(t, m, "rateLimited")
+			if hdr.Get("Retry-After") == "" {
+				t.Error("rateLimited needs Retry-After")
+			}
+		}
+		if i == 0 {
+			first = r
+		}
+	}
+	if code, m, _ := first.post(e.srv.URL+"/acme/new-account", first.nonce(), nil, []byte(`{"termsOfServiceAgreed":true}`)); code != http.StatusOK {
+		t.Fatalf("an existing key must find its account despite the limit: %d %v", code, m)
+	}
+}

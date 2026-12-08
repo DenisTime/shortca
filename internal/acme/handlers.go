@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -73,6 +75,10 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 	}
 	if s.st.Counts().Accounts >= s.o.MaxAccounts {
 		return rateLimited(w, "the CA has reached its limit of %d accounts", s.o.MaxAccounts)
+	}
+	if ok, wait := s.newAccounts.take(s.o.Now(), s.o.AccountsPerMinute); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(wait.Seconds())))))
+		return newProblem(http.StatusTooManyRequests, "rateLimited", "too many new accounts (limit %d a minute)", s.o.AccountsPerMinute)
 	}
 	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, eabKID, s.o.Now())
 	if err != nil {
