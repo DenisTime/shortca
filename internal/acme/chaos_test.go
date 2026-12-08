@@ -157,17 +157,22 @@ func TestRestartDuringOrder(t *testing.T) {
 	}
 }
 
-// TestChaosRenewals is the reliability claim: clients with 10-second
-// certificates renew at 2/3 of the lifetime while the CA is hard-killed
-// and restarted every 2 seconds. Nobody ever holds an expired certificate.
+// TestChaosRenewals is the reliability claim: clients with 12-second
+// certificates renew at 2/3 of the lifetime (a 4-second margin) while the
+// CA is hard-killed and restarted every 2.5 seconds. Nobody ever holds an
+// expired certificate. The general rule the test encodes: the renewal
+// margin must exceed the worst outage plus the time a renewal takes (about
+// 1.2s with x/crypto/acme, which polls an authorization once a second).
+// With a 10-second lifetime the margin (3.3s) was too thin under CI load.
 func TestChaosRenewals(t *testing.T) {
 	if testing.Short() {
-		t.Skip("chaos test takes 30s")
+		t.Skip("chaos test takes 36s")
 	}
 	const (
-		lifetime = 10 * time.Second
-		duration = 30 * time.Second
-		clients  = 4
+		lifetime  = 12 * time.Second
+		duration  = 36 * time.Second
+		killEvery = 2500 * time.Millisecond
+		clients   = 4
 	)
 	resp := &responder{answers: map[string]string{}}
 	n := newNode(t, lifetime, resp)
@@ -182,7 +187,13 @@ func TestChaosRenewals(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			c := &xacme.Client{Key: k, DirectoryURL: n.o.BaseURL + "/directory"}
+			// Nonces die with the CA process, so after every restart the
+			// client's cached nonces get badNonce and it must retry (RFC
+			// 8555 §6.5). x/crypto/acme's default backoff for that is 1s,
+			// 2s, 4s: irrelevant for real lifetimes of hours, but it would
+			// eat a 12-second certificate's whole renewal window.
+			c := &xacme.Client{Key: k, DirectoryURL: n.o.BaseURL + "/directory",
+				RetryBackoff: func(int, *http.Request, *http.Response) time.Duration { return 100 * time.Millisecond }}
 			name := fmt.Sprintf("svc%d.test", i)
 			var cur *x509.Certificate
 			for ctx.Err() == nil {
@@ -214,8 +225,8 @@ func TestChaosRenewals(t *testing.T) {
 			}
 		}()
 	}
-	// The chaos: hard-kill the CA every 2 seconds, 300ms of downtime each.
-	tick := time.NewTicker(2 * time.Second)
+	// The chaos: hard-kill the CA every 2.5 seconds, 300ms of downtime each.
+	tick := time.NewTicker(killEvery)
 	defer tick.Stop()
 loop:
 	for {

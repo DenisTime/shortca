@@ -1,0 +1,136 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	xacme "golang.org/x/crypto/acme"
+)
+
+func freePort(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	return fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+}
+
+type answers struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (a *answers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, _ = io.WriteString(w, a.m[strings.TrimPrefix(r.URL.Path, "/.well-known/acme-challenge/")])
+}
+
+func TestServeOverHTTPS(t *testing.T) {
+	state := t.TempDir()
+	var root bytes.Buffer
+	if code := run(context.Background(), []string{"root", "--state", state}, &root, io.Discard); code != 0 || !strings.Contains(root.String(), "BEGIN CERTIFICATE") {
+		t.Fatalf("root: exit %d %q", code, root.String())
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(root.Bytes())
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 10 * time.Second}
+
+	ans := &answers{m: map[string]string{}}
+	responder := httptest.NewServer(ans)
+	defer responder.Close()
+	port := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int)
+	go func() {
+		done <- run(ctx, []string{"serve", "--state", state, "--listen", "127.0.0.1:" + port, "--tls-names", "localhost",
+			"--lifetime", "2h", "--http01-address", responder.Listener.Addr().String()}, io.Discard, io.Discard)
+	}()
+	base := "https://localhost:" + port
+	var err error
+	for range 100 {
+		var resp *http.Response
+		if resp, err = hc.Get(base + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("server never became healthy over TLS trusted by the root: %v", err)
+	}
+	resp, _ := hc.Get(base + "/directory")
+	var dir map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&dir)
+	_ = resp.Body.Close()
+	if u, _ := dir["newOrder"].(string); u != base+"/acme/new-order" {
+		t.Fatalf("directory URLs must use the external base URL: %v", dir)
+	}
+
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	c := &xacme.Client{Key: k, DirectoryURL: base + "/directory", HTTPClient: hc}
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.AuthorizeOrder(ctx, xacme.DomainIDs("app.test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	for _, ch := range z.Challenges {
+		ka, _ := c.HTTP01ChallengeResponse(ch.Token)
+		ans.mu.Lock()
+		ans.m[ch.Token] = ka
+		ans.mu.Unlock()
+		if _, err := c.Accept(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if o, err = c.WaitOrder(ctx, o.URI); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csr, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{"app.test"}}, key)
+	ders, _, err := c.CreateOrderCert(ctx, o.FinalizeURL, csr, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(ders[0])
+	if got := leaf.NotAfter.Sub(leaf.NotBefore); got != 2*time.Hour {
+		t.Errorf("--lifetime 2h gave %v", got)
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("graceful shutdown: exit %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not stop after cancellation")
+	}
+}
+
+func TestUsage(t *testing.T) {
+	for _, args := range [][]string{{}, {"bogus"}, {"serve", "--lifetime", "nope"}} {
+		if code := run(context.Background(), args, io.Discard, io.Discard); code != 1 {
+			t.Errorf("%v: exit %d, want 1", args, code)
+		}
+	}
+}

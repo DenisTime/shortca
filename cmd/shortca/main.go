@@ -1,0 +1,171 @@
+// Command shortca is a small ACME CA for short-lived certificates.
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/DenisTime/shortca/internal/acme"
+	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/store"
+)
+
+const usage = `shortca: a small ACME CA for short-lived certificates.
+
+Usage:
+  shortca serve [flags]     run the ACME server (HTTPS)
+  shortca root  --state DIR print the root certificate (creating the CA if needed)
+
+Serve flags:
+  --state DIR              CA keys, accounts and certificates (default ./shortca-state)
+  --listen ADDR            default :14000
+  --tls-names NAMES        names for the server's own TLS certificate (default localhost)
+  --base-url URL           how clients reach the server (default https://<first tls name>:<port>)
+  --lifetime 24h           certificate lifetime
+  --max-lifetime 168h      the longest notAfter a client may ask for
+  --http01-address H:P     send every HTTP-01 check to this address (test clusters)
+
+The ACME directory is <base-url>/directory. Clients must trust the root ("shortca root").
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 1
+	}
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, "shortca:", err)
+		return 1
+	}
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	state := fs.String("state", "shortca-state", "")
+	switch args[0] {
+	case "root":
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		c, err := ca.Load(filepath.Join(*state, "ca"), time.Now())
+		if err != nil {
+			return fail(err)
+		}
+		_ = pem.Encode(stdout, &pem.Block{Type: "CERTIFICATE", Bytes: c.Roots()[0].Raw})
+		return 0
+	case "serve":
+	case "-h", "--help", "help":
+		fmt.Fprint(stdout, usage)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usage)
+		return 1
+	}
+
+	listen := fs.String("listen", ":14000", "")
+	tlsNames := fs.String("tls-names", "localhost", "")
+	baseURL := fs.String("base-url", "", "")
+	lifetime := fs.Duration("lifetime", 24*time.Hour, "")
+	maxLifetime := fs.Duration("max-lifetime", 7*24*time.Hour, "")
+	http01 := fs.String("http01-address", "", "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 1
+	}
+	if *lifetime <= 0 || *maxLifetime < *lifetime {
+		return fail(errors.New("--lifetime must be positive and at most --max-lifetime"))
+	}
+	names := strings.Split(*tlsNames, ",")
+	_, port, err := net.SplitHostPort(*listen)
+	if err != nil {
+		return fail(fmt.Errorf("--listen: %w", err))
+	}
+	if *baseURL == "" {
+		*baseURL = "https://" + net.JoinHostPort(names[0], port)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(stderr, nil))
+	c, err := ca.Load(filepath.Join(*state, "ca"), time.Now())
+	if err != nil {
+		return fail(err)
+	}
+	st, err := store.Open(filepath.Join(*state, "store"))
+	if err != nil {
+		return fail(err)
+	}
+	cert, err := serverCert(c, names)
+	if err != nil {
+		return fail(err)
+	}
+	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
+		HTTP01Address: *http01, Logger: logger})
+	defer srv.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.Handle("/", srv)
+	hs := &http.Server{
+		Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- hs.ListenAndServeTLS("", "") }()
+	logger.Info("serving", "directory", *baseURL+"/directory", "lifetime", lifetime.String())
+	select {
+	case err := <-errc:
+		return fail(err)
+	case <-ctx.Done():
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := hs.Shutdown(sctx); err != nil {
+		return fail(err)
+	}
+	logger.Info("stopped")
+	return 0
+}
+
+// serverCert issues the server's own TLS certificate from its CA, so
+// clients trust exactly one root. It is re-issued at every start.
+func serverCert(c *ca.CA, names []string) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: names}, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	csr, err := ca.CheckCSR(der, names)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	now := time.Now()
+	chain, err := c.Issue(csr, ca.NormalizeNames(names), now.Add(-time.Minute), now.Add(90*24*time.Hour))
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: chain, PrivateKey: key}, nil
+}
