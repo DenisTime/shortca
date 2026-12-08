@@ -1,8 +1,9 @@
-// Package store keeps shortca's state. Accounts and issued certificates are
-// persisted (a client's key keeps working, and a certificate stays
-// downloadable, across restarts); orders, authorizations and challenges
-// live in memory and expire. After a restart a client simply creates a new
-// order, which is exactly what ACME clients do on a 404.
+// Package store keeps shortca's state, all of it persisted: accounts and
+// issued certificates, and also orders, authorizations and challenges. A
+// CA restart must not lose an order in flight: cert-manager treats a 404
+// on an order as a failed issuance and backs off for an hour, longer than
+// a short-lived certificate has left. (An earlier design kept orders in
+// memory; the kind chaos demo caught it.)
 package store
 
 import (
@@ -106,7 +107,48 @@ func Open(dir string) (*Store, error) {
 			s.byThumb[a.Thumbprint] = a.ID
 		}
 	}
+	b, err = os.ReadFile(filepath.Join(dir, "pending.json"))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		var p pendingFile
+		if err := json.Unmarshal(b, &p); err != nil {
+			return nil, fmt.Errorf("pending.json is corrupt: %w", err)
+		}
+		for _, o := range p.Orders {
+			s.orders[o.ID] = o
+		}
+		for _, z := range p.Authzs {
+			s.authzs[z.ID] = z
+			for _, c := range z.Challenges {
+				s.challenges[c.ID] = z.ID
+			}
+		}
+	}
 	return s, nil
+}
+
+type pendingFile struct {
+	Orders []*Order `json:"orders"`
+	Authzs []*Authz `json:"authorizations"`
+}
+
+// savePendingLocked persists orders and authorizations (atomic, fsynced).
+func (s *Store) savePendingLocked() error {
+	p := pendingFile{Orders: []*Order{}, Authzs: []*Authz{}}
+	for _, o := range s.orders {
+		p.Orders = append(p.Orders, o)
+	}
+	for _, z := range s.authzs {
+		p.Authzs = append(p.Authzs, z)
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.dir, "pending.json"), b)
 }
 
 // NewID returns a random URL-safe identifier.
@@ -184,12 +226,16 @@ func (s *Store) AccountByThumbprint(tp string) (Account, bool) {
 }
 
 // NewOrder stores an order and assigns its ID.
-func (s *Store) NewOrder(o Order) Order {
+func (s *Store) NewOrder(o Order) (Order, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o.ID = NewID()
 	s.orders[o.ID] = &o
-	return o
+	if err := s.savePendingLocked(); err != nil {
+		delete(s.orders, o.ID)
+		return Order{}, err
+	}
+	return o, nil
 }
 
 // Order returns a copy of an order.
@@ -227,11 +273,14 @@ func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	if !ok {
 		return errors.New("no such order")
 	}
-	return f(o)
+	if err := f(o); err != nil {
+		return err
+	}
+	return s.savePendingLocked()
 }
 
 // NewAuthz stores an authorization, assigning IDs to it and its challenges.
-func (s *Store) NewAuthz(z Authz) Authz {
+func (s *Store) NewAuthz(z Authz) (Authz, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	z.ID = NewID()
@@ -241,7 +290,27 @@ func (s *Store) NewAuthz(z Authz) Authz {
 		s.challenges[z.Challenges[i].ID] = z.ID
 	}
 	s.authzs[z.ID] = &z
-	return s.copyAuthz(&z)
+	if err := s.savePendingLocked(); err != nil {
+		return Authz{}, err
+	}
+	return s.copyAuthz(&z), nil
+}
+
+// Processing returns the authorizations that have a challenge being
+// validated: after a restart their validation must be resumed.
+func (s *Store) Processing() []Authz {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Authz
+	for _, z := range s.authzs {
+		for _, c := range z.Challenges {
+			if c.Status == StatusProcessing {
+				out = append(out, s.copyAuthz(z))
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (s *Store) copyAuthz(z *Authz) Authz {
@@ -284,7 +353,10 @@ func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 	if !ok {
 		return errors.New("no such authorization")
 	}
-	return f(z)
+	if err := f(z); err != nil {
+		return err
+	}
+	return s.savePendingLocked()
 }
 
 // Sweep drops expired orders and authorizations.
@@ -304,6 +376,7 @@ func (s *Store) Sweep(now time.Time) {
 			delete(s.authzs, id)
 		}
 	}
+	_ = s.savePendingLocked() // best effort: an unsaved sweep is redone next time
 }
 
 var serialRE = regexp.MustCompile(`^[0-9a-f]{1,64}$`)

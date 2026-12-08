@@ -65,7 +65,39 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 	s.routes()
 	s.wg.Add(1)
 	go s.sweep()
+	s.resume()
 	return s
+}
+
+// resume restarts the validations that were in flight when the previous
+// process stopped. The key authorization is rebuilt from the account's
+// stored key and the challenge token.
+func (s *Server) resume() {
+	for _, z := range s.st.Processing() {
+		acct, ok := s.st.AccountByID(z.AccountID)
+		if !ok {
+			continue
+		}
+		key, err := jose.ParseJWK(acct.JWK)
+		if err != nil {
+			continue
+		}
+		for _, c := range z.Challenges {
+			if c.Status != store.StatusProcessing {
+				continue
+			}
+			keyAuth, err := jose.KeyAuthorization(c.Token, key)
+			if err != nil {
+				continue
+			}
+			s.o.Logger.Info("resuming validation", "domain", z.Identifier)
+			s.wg.Add(1)
+			go func(zid, cid, domain, token string) {
+				defer s.wg.Done()
+				s.validate(zid, cid, domain, token, keyAuth)
+			}(z.ID, c.ID, z.Identifier, c.Token)
+		}
+	}
 }
 
 // Close stops background work (validations, sweeping) and waits for it.

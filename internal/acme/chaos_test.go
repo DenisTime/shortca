@@ -131,8 +131,9 @@ func obtain(ctx context.Context, c *xacme.Client, resp *responder, name string) 
 	return x509.ParseCertificate(ders[0])
 }
 
-// Review Focus 3: a restart loses in-flight orders; the client's account
-// survives and a new order succeeds.
+// Review Focus 3 (and the kind demo's finding): an order from before a
+// restart must still complete after it. cert-manager treats a vanished
+// order as a failed issuance and backs off for an hour.
 func TestRestartDuringOrder(t *testing.T) {
 	resp := &responder{answers: map[string]string{}}
 	n := newNode(t, time.Hour, resp)
@@ -148,12 +149,63 @@ func TestRestartDuringOrder(t *testing.T) {
 	}
 	n.kill()
 	n.start()
-	if _, err := c.GetOrder(ctx, o.URI); err == nil {
-		t.Fatal("an order from before the restart must be gone")
+	if _, err := c.GetOrder(ctx, o.URI); err != nil {
+		t.Fatalf("an order from before the restart must survive it: %v", err)
 	}
-	cert, err := obtain(ctx, c, resp, "a.test")
-	if err != nil || cert.DNSNames[0] != "a.test" {
-		t.Fatalf("the same account must get a certificate with a new order: %v", err)
+	z, err := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ka, _ := c.HTTP01ChallengeResponse(z.Challenges[0].Token)
+	resp.set(z.Challenges[0].Token, ka)
+	if _, err := c.Accept(ctx, z.Challenges[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitAuthorization(ctx, o.AuthzURLs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if o, err = c.WaitOrder(ctx, o.URI); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	csr, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{"a.test"}}, key)
+	if _, _, err := c.CreateOrderCert(ctx, o.FinalizeURL, csr, true); err != nil {
+		t.Fatalf("finalizing the pre-restart order: %v", err)
+	}
+}
+
+// A validation in progress when the CA dies is resumed after the restart.
+func TestRestartDuringValidation(t *testing.T) {
+	resp := &responder{answers: map[string]string{}}
+	n := newNode(t, time.Hour, resp)
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	c := &xacme.Client{Key: k, DirectoryURL: n.o.BaseURL + "/directory"}
+	ctx := context.Background()
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil {
+		t.Fatal(err)
+	}
+	o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("slow.test"))
+	z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	ka, _ := c.HTTP01ChallengeResponse(z.Challenges[0].Token)
+	slow := make(chan struct{})
+	resp.handler = func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-slow: // after the restart: answer at once
+		case <-time.After(3 * time.Second):
+		}
+		_, _ = w.Write([]byte(ka))
+	}
+	if _, err := c.Accept(ctx, z.Challenges[0]); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond) // the validation is now in flight
+	n.kill()
+	close(slow)
+	n.start()
+	wctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if _, err := c.WaitAuthorization(wctx, o.AuthzURLs[0]); err != nil {
+		t.Fatalf("the interrupted validation must be resumed after the restart: %v", err)
 	}
 }
 

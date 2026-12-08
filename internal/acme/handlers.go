@@ -172,14 +172,20 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	expires := now.Add(pendingTTL)
 	var authzIDs []string
 	for _, n := range names {
-		z := s.st.NewAuthz(store.Authz{
+		z, err := s.st.NewAuthz(store.Authz{
 			AccountID: req.account.ID, Identifier: n, Status: store.StatusPending, Expires: expires,
 			Challenges: []store.Challenge{{Type: "http-01", Token: store.NewID() + store.NewID(), Status: store.StatusPending}},
 		})
+		if err != nil {
+			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		}
 		authzIDs = append(authzIDs, z.ID)
 	}
-	o := s.st.NewOrder(store.Order{AccountID: req.account.ID, Status: store.StatusPending, Expires: expires,
+	o, err := s.st.NewOrder(store.Order{AccountID: req.account.ID, Status: store.StatusPending, Expires: expires,
 		Identifiers: names, NotBefore: p.NotBefore, NotAfter: p.NotAfter, AuthzIDs: authzIDs})
+	if err != nil {
+		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+	}
 	w.Header().Set("Location", s.url(pathOrder+o.ID))
 	writeJSON(w, http.StatusCreated, s.orderJSON(o))
 	return nil
@@ -345,6 +351,11 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 
 func (s *Server) validate(authzID, challID, domain, token, keyAuth string) {
 	err := s.http01(s.ctx, domain, token, keyAuth)
+	if s.ctx.Err() != nil {
+		// The server is stopping: this is not a failed validation. Leave
+		// the challenge "processing"; the next start resumes it.
+		return
+	}
 	now := s.o.Now()
 	_ = s.st.UpdateAuthz(authzID, func(z *store.Authz) error {
 		for i := range z.Challenges {

@@ -9,7 +9,7 @@ import (
 
 var now = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
-func TestAccountsPersistOrdersDoNot(t *testing.T) {
+func TestAccountsAndOrdersPersist(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)
 	if err != nil {
@@ -22,7 +22,7 @@ func TestAccountsPersistOrdersDoNot(t *testing.T) {
 	if again, existed, _ := s.CreateAccount("tp-1", nil, nil, now); !existed || again.ID != a.ID {
 		t.Fatal("the same key must map to the same account")
 	}
-	o := s.NewOrder(Order{AccountID: a.ID, Identifiers: []string{"a.test"}, Status: StatusPending, Expires: now.Add(time.Hour)})
+	o, _ := s.NewOrder(Order{AccountID: a.ID, Identifiers: []string{"a.test"}, Status: StatusPending, Expires: now.Add(time.Hour)})
 	if _, ok := s.Order(o.ID); !ok {
 		t.Fatal("order not stored")
 	}
@@ -38,8 +38,35 @@ func TestAccountsPersistOrdersDoNot(t *testing.T) {
 	if _, ok := s2.AccountByID(a.ID); !ok {
 		t.Fatal("AccountByID after reopen")
 	}
-	if _, ok := s2.Order(o.ID); ok {
-		t.Fatal("orders live in memory only and must not survive a reopen")
+	// Orders survive a restart: cert-manager treats a vanished order as a
+	// failure and backs off for an hour.
+	got2, ok := s2.Order(o.ID)
+	if !ok || got2.AccountID != a.ID || got2.Identifiers[0] != "a.test" {
+		t.Fatalf("order after reopen: %+v %v", got2, ok)
+	}
+}
+
+func TestAuthorizationsPersist(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	z, _ := s.NewAuthz(Authz{AccountID: "acct", Identifier: "a.test", Status: StatusPending, Expires: now.Add(time.Hour),
+		Challenges: []Challenge{{Type: "http-01", Token: "tok", Status: StatusPending}}})
+	_ = s.UpdateAuthz(z.ID, func(a *Authz) error { a.Challenges[0].Status = StatusProcessing; return nil })
+	s2, _ := Open(dir)
+	got, ok := s2.Authz(z.ID)
+	if !ok || got.Challenges[0].Status != StatusProcessing {
+		t.Fatalf("authz after reopen: %+v %v", got, ok)
+	}
+	if byChal, ok := s2.AuthzForChallenge(z.Challenges[0].ID); !ok || byChal.ID != z.ID {
+		t.Fatal("challenge index must be rebuilt on reopen")
+	}
+	if p := s2.Processing(); len(p) != 1 || p[0].ID != z.ID {
+		t.Fatalf("Processing() = %+v, want the authz with a processing challenge", p)
+	}
+	s2.Sweep(now.Add(2 * time.Hour))
+	s3, _ := Open(dir)
+	if _, ok := s3.Authz(z.ID); ok {
+		t.Fatal("a sweep must be persisted too")
 	}
 }
 
@@ -61,14 +88,14 @@ func TestCertificatesPersist(t *testing.T) {
 
 func TestUpdateAndSweep(t *testing.T) {
 	s, _ := Open(t.TempDir())
-	o := s.NewOrder(Order{Status: StatusPending, Expires: now.Add(time.Minute)})
+	o, _ := s.NewOrder(Order{Status: StatusPending, Expires: now.Add(time.Minute)})
 	if err := s.UpdateOrder(o.ID, func(o *Order) error { o.Status = StatusReady; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := s.Order(o.ID); got.Status != StatusReady {
 		t.Fatalf("status %q", got.Status)
 	}
-	z := s.NewAuthz(Authz{Identifier: "a.test", Status: StatusPending, Expires: now.Add(time.Minute),
+	z, _ := s.NewAuthz(Authz{Identifier: "a.test", Status: StatusPending, Expires: now.Add(time.Minute),
 		Challenges: []Challenge{{Type: "http-01", Token: "tok", Status: StatusPending}}})
 	if got, ok := s.Authz(z.ID); !ok || got.Challenges[0].ID == "" {
 		t.Fatalf("challenge IDs must be assigned: %+v", got)
