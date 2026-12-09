@@ -50,14 +50,34 @@ var Algorithms = []string{"ES256", "ES384", "RS256", "EdDSA"}
 // strictObject parses exactly one JSON object with nothing after it.
 // Member names are matched case-sensitively by the callers (Go's struct
 // decoding would match "Protected" to "protected").
+// A member name may appear once (RFC 7515 §5.2 allows rejecting
+// duplicates), so a check and a use can never read different values.
 func strictObject(b []byte) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(bytes.NewReader(b))
-	var m map[string]json.RawMessage
-	if err := dec.Decode(&m); err != nil {
-		return nil, err
-	}
-	if m == nil {
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, errors.New("not a JSON object")
+	}
+	m := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, ok := t.(string)
+		if !ok {
+			return nil, errors.New("not a JSON object")
+		}
+		if _, dup := m[name]; dup {
+			return nil, fmt.Errorf("member %q appears twice", name)
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		m[name] = v
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("trailing data after the JSON object")
@@ -77,6 +97,12 @@ func stringMember(m map[string]json.RawMessage, name string) (string, error) {
 	}
 	return v, nil
 }
+
+// SigningInput is what the signature covers: protected "." payload.
+func (s *Signed) SigningInput() []byte { return []byte(s.protected + "." + s.payload) }
+
+// Signature is the decoded signature.
+func (s *Signed) Signature() []byte { return s.signature }
 
 // ParseJWS parses a flattened JSON JWS. Fields must be unpadded base64url;
 // member names are case-sensitive; unknown members, trailing data and any

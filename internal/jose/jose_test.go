@@ -254,3 +254,15 @@ func TestJWSStrictness(t *testing.T) {
 		t.Errorf("an alg/key mismatch must be ErrAlgorithm, got %v", err)
 	}
 }
+
+// RFC 7515 §5.2 lets a parser reject duplicate member names; shortca does,
+// so a duplicate "signature" or "url" cannot mean one thing to a check and
+// another to its use.
+func TestJWSDuplicateMembers(t *testing.T) {
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	good := string(sign(t, "ES256", k, map[string]any{"nonce": "n", "url": "u", "kid": "k"}, []byte(`{}`)))
+	dup := strings.Replace(good, `"signature":`, `"signature":"AAAA","signature":`, 1)
+	if _, err := ParseJWS([]byte(dup)); err == nil {
+		t.Error("a duplicate member must be rejected")
+	}
+}

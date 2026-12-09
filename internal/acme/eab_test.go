@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"hash"
 	"net/http"
+	"strings"
 	"testing"
 
 	xacme "golang.org/x/crypto/acme"
@@ -81,6 +82,10 @@ func TestEABRejections(t *testing.T) {
 		"url of another endpoint":    binding("HS256", "team-a", e.srv.URL+"/acme/new-order", jwk, eabKey),
 		"payload is another account": binding("HS256", "team-a", newAcct, otherJWK, eabKey),
 		"not a JWS":                  json.RawMessage(`"nope"`),
+		"case-variant members":       caseVariant(binding("HS256", "team-a", newAcct, jwk, eabKey)),
+		"duplicate signature":        dupSignature(binding("HS256", "team-a", newAcct, jwk, eabKey)),
+		"crit header":                bindingHeader(map[string]any{"alg": "HS256", "kid": "team-a", "url": newAcct, "crit": []string{"exp"}}, jwk, eabKey),
+		"uppercase ALG header":       bindingHeader(map[string]any{"ALG": "HS256", "kid": "team-a", "url": newAcct}, jwk, eabKey),
 	} {
 		body, _ := json.Marshal(map[string]any{"termsOfServiceAgreed": true, "externalAccountBinding": b})
 		code, m, _ := r.post(newAcct, r.nonce(), nil, body)
@@ -128,5 +133,58 @@ func TestEABAlgorithms(t *testing.T) {
 		if code, m, _ := r.post(newAcct, r.nonce(), nil, body); code != http.StatusCreated {
 			t.Errorf("%s: %d %v", alg, code, m)
 		}
+	}
+}
+
+// bindingHeader MACs a binding with an arbitrary protected header.
+func bindingHeader(h map[string]any, jwk, key []byte) json.RawMessage {
+	b64 := base64.RawURLEncoding
+	ph, _ := json.Marshal(h)
+	p, pl := b64.EncodeToString(ph), b64.EncodeToString(jwk)
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(p + "." + pl))
+	out, _ := json.Marshal(map[string]string{"protected": p, "payload": pl, "signature": b64.EncodeToString(m.Sum(nil))})
+	return out
+}
+
+func caseVariant(b json.RawMessage) json.RawMessage {
+	return json.RawMessage(strings.NewReplacer(`"protected"`, `"PROTECTED"`, `"payload"`, `"Payload"`).Replace(string(b)))
+}
+
+func dupSignature(b json.RawMessage) json.RawMessage {
+	return json.RawMessage(strings.Replace(string(b), `"signature":`, `"signature":"AAAA","signature":`, 1))
+}
+
+// On a CA that does not require EAB, a valid binding is still verified and
+// recorded, an invalid one refused, and "null" means no binding.
+func TestEABOnOpenCA(t *testing.T) {
+	e := newEnv(t)
+	e.acme.o.EABKeys = map[string][]byte{"team-a": eabKey}
+	newAcct := e.srv.URL + "/acme/new-account"
+	register := func(b json.RawMessage) (int, map[string]any, *raw) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		r := &raw{e: e, key: k}
+		jwk, _ := jose.MarshalJWK(k.Public())
+		if b == nil {
+			b = binding("HS256", "team-a", newAcct, jwk, eabKey)
+		}
+		body, _ := json.Marshal(map[string]any{"termsOfServiceAgreed": true, "externalAccountBinding": b})
+		code, m, hdr := r.post(newAcct, r.nonce(), nil, body)
+		r.kid = hdr.Get("Location")
+		return code, m, r
+	}
+	code, _, r := register(nil)
+	if code != http.StatusCreated {
+		t.Fatalf("valid binding: %d", code)
+	}
+	id := r.kid[strings.LastIndex(r.kid, "/")+1:]
+	if acct, err := e.acme.st.AccountByID(id); err != nil || acct.EABKeyID != "team-a" {
+		t.Errorf("the binding must be recorded on an open CA: %+v %v", acct, err)
+	}
+	if code, m, _ := register(json.RawMessage(`{"protected":"x","payload":"y","signature":"z"}`)); code == http.StatusCreated {
+		t.Errorf("an invalid binding must be refused on an open CA too: %v", m)
+	}
+	if code, m, _ := register(json.RawMessage(`null`)); code != http.StatusCreated {
+		t.Errorf(`"externalAccountBinding": null on an open CA: %d %v`, code, m)
 	}
 }

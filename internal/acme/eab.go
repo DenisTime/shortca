@@ -1,11 +1,9 @@
 package acme
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,34 +20,19 @@ import (
 // thumbprint), or anyone who saw one binding could register their own key
 // with it.
 func verifyEAB(binding, outerJWK json.RawMessage, newAccountURL string, keys map[string][]byte) (string, error) {
-	var raw struct{ Protected, Payload, Signature string }
-	dec := json.NewDecoder(bytes.NewReader(binding))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return "", fmt.Errorf("externalAccountBinding is not a flattened JWS: %w", err)
-	}
-	b64 := base64.RawURLEncoding.Strict()
-	ph, err1 := b64.DecodeString(raw.Protected)
-	payload, err2 := b64.DecodeString(raw.Payload)
-	sig, err3 := b64.DecodeString(raw.Signature)
-	if err := errors.Join(err1, err2, err3); err != nil {
+	// The same strict parser as every request: case-sensitive member names,
+	// no unknown or duplicate members, no "crit", no trailing data.
+	jws, err := jose.ParseJWS(binding)
+	if err != nil {
 		return "", fmt.Errorf("externalAccountBinding: %w", err)
 	}
-	var h struct {
-		Alg   string          `json:"alg"`
-		KID   string          `json:"kid"`
-		URL   string          `json:"url"`
-		Nonce json.RawMessage `json:"nonce"`
-	}
-	if err := json.Unmarshal(ph, &h); err != nil {
-		return "", fmt.Errorf("externalAccountBinding header: %w", err)
-	}
+	h := jws.Header
 	newHash := map[string]func() hash.Hash{"HS256": sha256.New, "HS384": sha512.New384, "HS512": sha512.New}[h.Alg]
 	switch {
 	case newHash == nil:
 		return "", fmt.Errorf("externalAccountBinding alg %q: want HS256, HS384 or HS512", h.Alg)
-	case h.Nonce != nil:
-		return "", errors.New("externalAccountBinding must not carry a nonce")
+	case h.Nonce != "" || len(h.JWK) > 0:
+		return "", errors.New("externalAccountBinding must carry neither a nonce nor a jwk")
 	case h.URL != newAccountURL:
 		return "", fmt.Errorf("externalAccountBinding url %q is not the newAccount URL", h.URL)
 	}
@@ -58,11 +41,11 @@ func verifyEAB(binding, outerJWK json.RawMessage, newAccountURL string, keys map
 		return "", fmt.Errorf("unknown external account key ID %q", h.KID)
 	}
 	mac := hmac.New(newHash, key)
-	mac.Write([]byte(raw.Protected + "." + raw.Payload))
-	if !hmac.Equal(mac.Sum(nil), sig) {
+	mac.Write(jws.SigningInput())
+	if !hmac.Equal(mac.Sum(nil), jws.Signature()) {
 		return "", errors.New("externalAccountBinding MAC does not verify")
 	}
-	bound, err := jose.ParseJWK(payload)
+	bound, err := jose.ParseJWK(jws.Payload)
 	if err != nil {
 		return "", fmt.Errorf("externalAccountBinding payload: %w", err)
 	}

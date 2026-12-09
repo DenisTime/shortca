@@ -71,7 +71,7 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 		return s.storeFailed(err)
 	}
 	switch {
-	case len(p.ExternalAccountBinding) > 0:
+	case len(p.ExternalAccountBinding) > 0 && string(p.ExternalAccountBinding) != "null":
 		kid, err := verifyEAB(p.ExternalAccountBinding, req.jws.Header.JWK, s.url(pathNewAccount), s.o.EABKeys)
 		if err != nil {
 			return newProblem(http.StatusUnauthorized, "unauthorized", "%v", err)
