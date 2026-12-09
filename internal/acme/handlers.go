@@ -486,7 +486,7 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 	if err != nil || z.AccountID != req.account.ID || s.o.Now().After(z.Expires) {
 		return newProblem(http.StatusNotFound, "malformed", "no such challenge")
 	}
-	start := false
+	start, lease := false, s.newLease()
 	if len(req.jws.Payload) > 0 { // a JSON object ("{}") asks the server to validate; empty is POST-as-GET
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(req.jws.Payload, &obj); err != nil || obj == nil {
@@ -503,6 +503,7 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 			for i := range a.Challenges {
 				if a.Challenges[i].ID == id && a.Challenges[i].Status == store.StatusPending && a.Status == store.StatusPending {
 					a.Challenges[i].Status = store.StatusProcessing
+					a.Lease = lease
 					start = true
 				}
 			}
@@ -528,7 +529,7 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.validate(z.ID, id, c.Type, z.Identifier, c.Token, keyAuth)
+			s.validate(z.ID, id, c.Type, z.Identifier, c.Token, keyAuth, lease.Token)
 		}()
 	}
 	w.Header().Add("Link", "<"+s.url(pathAuthz+z.ID)+">;rel=\"up\"")
@@ -536,12 +537,33 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 	return nil
 }
 
-func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth string) {
+// errLeaseLost aborts a write by a replica whose lease was taken over.
+var errLeaseLost = errors.New("the lease was taken over by another replica")
+
+// newLease is a fresh lease for this replica.
+func (s *Server) newLease() store.Lease {
+	return store.Lease{Owner: s.id, Token: store.NewID(), Until: s.o.Now().Add(s.o.Lease)}
+}
+
+// validate runs a challenge's validation and records the result. leaseToken
+// is the lease the caller holds on the authorization; the lease is renewed
+// when the validation leaves the concurrency queue, and the result is
+// written only if the token is still current.
+func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth, leaseToken string) {
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	case <-s.ctx.Done():
-		return // stopping: the challenge stays "processing" and is resumed
+		return // stopping: the challenge stays "processing" and is claimed again
+	}
+	if err := s.st.UpdateAuthz(authzID, func(z *store.Authz) error {
+		if z.Lease.Token != leaseToken {
+			return errLeaseLost
+		}
+		z.Lease.Until = s.o.Now().Add(s.o.Lease)
+		return nil
+	}); err != nil {
+		return // taken over while queued, or the store failed: whoever holds the lease validates
 	}
 	var err error
 	switch typ {
@@ -562,9 +584,10 @@ func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth string) 
 		// The result counts only for the validation still in progress: the
 		// client may have deactivated the authorization meanwhile, and a
 		// late result must not bring it back.
-		if z.Status != store.StatusPending {
+		if z.Status != store.StatusPending || z.Lease.Token != leaseToken {
 			return nil
 		}
+		z.Lease = store.Lease{}
 		for i := range z.Challenges {
 			if z.Challenges[i].ID != challID || z.Challenges[i].Status != store.StatusProcessing {
 				continue
@@ -612,19 +635,20 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 	// The CSR is persisted with the move to "processing" (atomically, and
 	// only from "ready": two racing finalizes cannot both win). If the CA
 	// dies before the order is "valid", the next start finishes it.
+	lease := s.newLease()
 	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
 		if o.Status != store.StatusReady {
 			return newProblem(http.StatusForbidden, "orderNotReady", "order is %s, not ready", o.Status)
 		}
-		o.Status, o.CSR = store.StatusProcessing, der
+		o.Status, o.CSR, o.Lease = store.StatusProcessing, der, lease
 		return nil
 	}); err != nil {
 		if pp, ok := err.(*problem); ok {
 			return pp
 		}
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		return s.storeFailed(err)
 	}
-	if pr := s.issue(o.ID); pr != nil {
+	if pr := s.issue(o.ID, lease.Token); pr != nil {
 		return pr
 	}
 	o, err = s.st.Order(o.ID)
@@ -640,7 +664,10 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 // order valid. It is idempotent enough for a resume: a crash after the
 // certificate is stored but before the order is valid issues a second
 // certificate for the same key and names, which is harmless.
-func (s *Server) issue(orderID string) *problem {
+//
+// token is the lease token the caller holds: every write is fenced by it,
+// so a replica whose lease was taken over cannot overwrite the result.
+func (s *Server) issue(orderID, token string) *problem {
 	o, err := s.st.Order(orderID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return s.storeFailed(err)
@@ -648,10 +675,13 @@ func (s *Server) issue(orderID string) *problem {
 	if err != nil || o.Status != store.StatusProcessing {
 		return newProblem(http.StatusNotFound, "malformed", "no order to issue")
 	}
+	if o.Lease.Token != token {
+		return newProblem(http.StatusConflict, "serverInternal", "the order is being issued by another replica")
+	}
 	back := func() {
 		_ = s.st.UpdateOrder(o.ID, func(o *store.Order) error {
-			if o.Status == store.StatusProcessing {
-				o.Status, o.CSR = store.StatusReady, nil
+			if o.Status == store.StatusProcessing && o.Lease.Token == token {
+				o.Status, o.CSR, o.Lease = store.StatusReady, nil, store.Lease{}
 			}
 			return nil
 		})
@@ -692,11 +722,18 @@ func (s *Server) issue(orderID string) *problem {
 		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
 	}
 	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
-		o.Status, o.CertSerial, o.CSR = store.StatusValid, serial, nil
+		if o.Status != store.StatusProcessing || o.Lease.Token != token {
+			return errLeaseLost // another replica took the order over; its result stands
+		}
+		o.Status, o.CertSerial, o.CSR, o.Lease = store.StatusValid, serial, nil, store.Lease{}
 		return nil
 	}); err != nil {
-		// Left in "processing" with its CSR: the next start finishes it.
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		if errors.Is(err, errLeaseLost) {
+			return newProblem(http.StatusConflict, "serverInternal", "the order was taken over by another replica")
+		}
+		// Left in "processing" with its CSR and lease: when the lease
+		// expires, a replica claims the order and finishes it.
+		return s.storeFailed(err)
 	}
 	s.o.Logger.Info("issued", "names", o.Identifiers, "serial", serial, "not_after", leaf.NotAfter)
 	return nil

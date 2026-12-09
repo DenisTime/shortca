@@ -203,8 +203,8 @@ func (s *Store) NewOrder(o store.Order) (store.Order, error) {
 	}
 	c, cancel := ctx()
 	defer cancel()
-	if _, err := s.pool.Exec(c, "INSERT INTO orders (id, account_id, status, expires, data) VALUES ($1, $2, $3, $4, $5)",
-		o.ID, o.AccountID, o.Status, o.Expires, b); err != nil {
+	if _, err := s.pool.Exec(c, "INSERT INTO orders (id, account_id, status, expires, lease_owner, lease_until, data) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		o.ID, o.AccountID, o.Status, o.Expires, o.Lease.Owner, o.Lease.Until, b); err != nil {
 		return store.Order{}, err
 	}
 	return o, nil
@@ -229,12 +229,8 @@ func (s *Store) UpdateOrder(id string, f func(*store.Order) error) error {
 		if err := f(&o); err != nil {
 			return err
 		}
-		b, err := json.Marshal(o)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(c, "UPDATE orders SET status = $2, expires = $3, data = $4 WHERE id = $1", id, o.Status, o.Expires, b)
-		return err
+		o.ID = id
+		return writeOrder(c, tx, o)
 	})
 }
 
@@ -265,15 +261,6 @@ func (s *Store) ProcessingOrders() ([]store.Order, error) {
 
 // --- authorizations ---
 
-func processing(z store.Authz) bool {
-	for _, c := range z.Challenges {
-		if c.Status == store.StatusProcessing {
-			return true
-		}
-	}
-	return false
-}
-
 // NewAuthz stores an authorization, assigning IDs to it and its challenges.
 func (s *Store) NewAuthz(z store.Authz) (store.Authz, error) {
 	z.ID = store.NewID()
@@ -286,8 +273,8 @@ func (s *Store) NewAuthz(z store.Authz) (store.Authz, error) {
 		return store.Authz{}, err
 	}
 	err = s.tx(func(c context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(c, "INSERT INTO authzs (id, account_id, status, expires, processing, data) VALUES ($1, $2, $3, $4, $5, $6)",
-			z.ID, z.AccountID, z.Status, z.Expires, processing(z), b); err != nil {
+		if _, err := tx.Exec(c, "INSERT INTO authzs (id, account_id, status, expires, processing, lease_owner, lease_until, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+			z.ID, z.AccountID, z.Status, z.Expires, store.ValidatingNow(z), z.Lease.Owner, z.Lease.Until, b); err != nil {
 			return err
 		}
 		for _, ch := range z.Challenges {
@@ -327,13 +314,8 @@ func (s *Store) UpdateAuthz(id string, f func(*store.Authz) error) error {
 		if err := f(&z); err != nil {
 			return err
 		}
-		b, err := json.Marshal(z)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(c, "UPDATE authzs SET status = $2, expires = $3, processing = $4, data = $5 WHERE id = $1",
-			id, z.Status, z.Expires, processing(z), b)
-		return err
+		z.ID = id
+		return writeAuthz(c, tx, z)
 	})
 }
 
@@ -430,4 +412,76 @@ func (s *Store) PruneCerts(before time.Time) (int, error) {
 	defer cancel()
 	tag, err := s.pool.Exec(c, "DELETE FROM certs WHERE not_after < $1", before)
 	return int(tag.RowsAffected()), err
+}
+
+// ClaimWork leases unfinished work to owner (see acme.Store). Rows another
+// claimer holds locked are skipped, so concurrent claims split the work.
+func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, reclaimOwn bool) ([]store.Authz, []store.Order, error) {
+	var zs []store.Authz
+	var os []store.Order
+	err := s.tx(func(c context.Context, tx pgx.Tx) error {
+		zs, os = nil, nil
+		const cond = "(lease_until <= $1 OR ($3 AND lease_owner = $2)) FOR UPDATE SKIP LOCKED"
+		rows, err := tx.Query(c, "SELECT data FROM authzs WHERE processing AND "+cond, now, owner, reclaimOwn)
+		if err != nil {
+			return err
+		}
+		bs, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return err
+		}
+		for _, b := range bs {
+			var z store.Authz
+			if err := json.Unmarshal(b, &z); err != nil {
+				return err
+			}
+			z.Lease = store.Lease{Owner: owner, Token: store.NewID(), Until: now.Add(lease)}
+			if err := writeAuthz(c, tx, z); err != nil {
+				return err
+			}
+			zs = append(zs, z)
+		}
+		rows, err = tx.Query(c, "SELECT data FROM orders WHERE status = 'processing' AND "+cond, now, owner, reclaimOwn)
+		if err != nil {
+			return err
+		}
+		if bs, err = pgx.CollectRows(rows, pgx.RowTo[[]byte]); err != nil {
+			return err
+		}
+		for _, b := range bs {
+			var o store.Order
+			if err := json.Unmarshal(b, &o); err != nil {
+				return err
+			}
+			o.Lease = store.Lease{Owner: owner, Token: store.NewID(), Until: now.Add(lease)}
+			if err := writeOrder(c, tx, o); err != nil {
+				return err
+			}
+			os = append(os, o)
+		}
+		return nil
+	})
+	return zs, os, err
+}
+
+// writeOrder and writeAuthz store an object and keep the queried columns,
+// the lease included, in step with it.
+func writeOrder(c context.Context, tx pgx.Tx, o store.Order) error {
+	b, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(c, "UPDATE orders SET status = $2, expires = $3, lease_owner = $4, lease_until = $5, data = $6 WHERE id = $1",
+		o.ID, o.Status, o.Expires, o.Lease.Owner, o.Lease.Until, b)
+	return err
+}
+
+func writeAuthz(c context.Context, tx pgx.Tx, z store.Authz) error {
+	b, err := json.Marshal(z)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(c, "UPDATE authzs SET status = $2, expires = $3, processing = $4, lease_owner = $5, lease_until = $6, data = $7 WHERE id = $1",
+		z.ID, z.Status, z.Expires, store.ValidatingNow(z), z.Lease.Owner, z.Lease.Until, b)
+	return err
 }

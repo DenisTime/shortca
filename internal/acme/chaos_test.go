@@ -25,6 +25,7 @@ import (
 	xacme "golang.org/x/crypto/acme"
 
 	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/pgtest"
 	"github.com/DenisTime/shortca/internal/store"
 )
 
@@ -52,7 +53,7 @@ func TestMain(m *testing.M) {
 		runTestCA()
 		return
 	}
-	os.Exit(m.Run())
+	os.Exit(pgtest.Main(m))
 }
 
 func runTestCA() {

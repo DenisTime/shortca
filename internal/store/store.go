@@ -62,6 +62,18 @@ type Order struct {
 	// CSR is stored with the move to "processing", so an issuance a crash
 	// interrupted can be finished at the next start.
 	CSR []byte `json:",omitempty"`
+	// Lease is held by the replica issuing the certificate.
+	Lease Lease `json:",omitzero"`
+}
+
+// Lease says which replica works on an object, until when, and with which
+// token: a result is written only by the holder of the current token, so a
+// worker whose lease expired and was claimed by another cannot overwrite
+// the newer result.
+type Lease struct {
+	Owner string
+	Token string
+	Until time.Time
 }
 
 // Authz is an ACME authorization for one identifier.
@@ -73,6 +85,7 @@ type Authz struct {
 	Status     string
 	Expires    time.Time
 	Challenges []Challenge
+	Lease      Lease `json:",omitzero"` // held by the replica validating a challenge
 }
 
 // Challenge is one way to prove control of an identifier.
@@ -666,4 +679,54 @@ func (s *Store) PruneCerts(before time.Time) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// Claimable reports whether work under lease l may be claimed by owner:
+// the lease expired (or was never taken), or it is owner's own and owner
+// asks to reclaim it (its first claim after a restart).
+func Claimable(l Lease, owner string, now time.Time, reclaimOwn bool) bool {
+	return !now.Before(l.Until) || (reclaimOwn && l.Owner == owner)
+}
+
+// ValidatingNow reports whether a challenge of z is being validated.
+func ValidatingNow(z Authz) bool {
+	for _, c := range z.Challenges {
+		if c.Status == StatusProcessing {
+			return true
+		}
+	}
+	return false
+}
+
+// ClaimWork leases unfinished work to owner (see acme.Store).
+func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, reclaimOwn bool) ([]Authz, []Order, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var zs []Authz
+	var os []Order
+	for id, z := range s.authzs {
+		if !ValidatingNow(*z) || !Claimable(z.Lease, owner, now, reclaimOwn) {
+			continue
+		}
+		c := s.copyAuthz(z)
+		c.Lease = Lease{Owner: owner, Token: NewID(), Until: now.Add(lease)}
+		if err := s.saveAuthzLocked(&c); err != nil {
+			return zs, os, err
+		}
+		s.authzs[id] = &c
+		zs = append(zs, s.copyAuthz(&c))
+	}
+	for id, o := range s.orders {
+		if o.Status != StatusProcessing || !Claimable(o.Lease, owner, now, reclaimOwn) {
+			continue
+		}
+		c := copyOrder(o)
+		c.Lease = Lease{Owner: owner, Token: NewID(), Until: now.Add(lease)}
+		if err := s.saveOrderLocked(&c); err != nil {
+			return zs, os, err
+		}
+		s.orders[id] = &c
+		os = append(os, copyOrder(&c))
+	}
+	return zs, os, nil
 }

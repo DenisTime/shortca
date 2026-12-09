@@ -36,6 +36,13 @@ type Store interface {
 	Counts() (store.Counts, error)
 	Sweep(now time.Time) error
 
+	// ClaimWork leases unfinished work (challenges being validated, orders
+	// being issued) to owner: work whose lease expired, and with
+	// reclaimOwn also owner's own unexpired leases (a restarted replica's
+	// first claim). Each claimed item gets a new lease token; concurrent
+	// claims never hand one item to two owners.
+	ClaimWork(owner string, now time.Time, lease time.Duration, reclaimOwn bool) ([]store.Authz, []store.Order, error)
+
 	PutCert(serial, accountID string, pemChain []byte, notAfter time.Time) error
 	Cert(serial string) (store.CertRecord, error)
 	MarkRevoked(serial string) (already bool, err error)

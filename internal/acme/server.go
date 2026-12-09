@@ -45,7 +45,17 @@ type Options struct {
 
 	// Nonces shares anti-replay nonces between replicas (pgstore); nil
 	// keeps them in this process's memory.
-	Nonces            Nonces
+	Nonces Nonces
+
+	// ReplicaID names this replica in leases on unfinished work. It must
+	// be stable across restarts of the same replica (a pod name) and
+	// unique among running replicas; default "single" (one replica).
+	ReplicaID string
+	// Lease is how long unfinished work stays with the replica that holds
+	// it before another may claim it (default 20 s); ClaimEvery is how
+	// often each replica looks for such work (default 2 s).
+	Lease, ClaimEvery time.Duration
+
 	AccountsPerMinute int // new accounts, all clients together (default 60)
 
 	// CertRetention is how long an issued certificate is kept after it
@@ -69,6 +79,7 @@ type Server struct {
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
 	sem         chan struct{} // bounds concurrent validations
+	id          string        // this replica, in leases
 	newAccounts bucket
 
 	validateTimeout time.Duration
@@ -94,6 +105,15 @@ func New(c *ca.CA, st Store, o Options) *Server {
 			*l.v = l.def
 		}
 	}
+	if o.ReplicaID == "" {
+		o.ReplicaID = "single"
+	}
+	if o.Lease <= 0 {
+		o.Lease = 20 * time.Second
+	}
+	if o.ClaimEvery <= 0 {
+		o.ClaimEvery = 2 * time.Second
+	}
 	if o.CertRetention <= 0 {
 		o.CertRetention = 30 * 24 * time.Hour
 	}
@@ -107,26 +127,41 @@ func New(c *ca.CA, st Store, o Options) *Server {
 		nonceSet = newNonces()
 	}
 	s := &Server{ca: c, st: st, o: o, mux: http.NewServeMux(), nonces: nonceSet, ctx: ctx, cancel: cancel,
-		sem: make(chan struct{}, o.MaxValidations), validateTimeout: http01Timeout}
+		sem: make(chan struct{}, o.MaxValidations), validateTimeout: http01Timeout, id: o.ReplicaID}
 	s.routes()
 	if err := st.Sweep(o.Now()); err != nil { // state that expired while the CA was down
 		o.Logger.Error("sweep", "err", err)
 	}
-	s.wg.Add(1)
+	s.wg.Add(2)
 	go s.sweep()
-	s.resume()
+	go s.claimLoop()
 	return s
 }
 
-// resume finishes the work the previous process was doing when it died:
-// validations in flight, and issuances between "processing" and "valid".
-// A client polling that order or challenge sees it complete as if nothing
-// had happened; a client given a 404 instead (cert-manager, for one) would
-// count a failed issuance and back off for an hour.
-func (s *Server) resume() {
-	authzs, err := s.st.Processing()
+// claimLoop finishes unfinished work: validations and issuances whose
+// lease expired, because the replica holding them died (a 404 or a stuck
+// order instead would make cert-manager count a failed issuance and back
+// off for an hour). Its first claim, at start, also takes back this
+// replica's own unexpired leases: they belong to its previous life.
+func (s *Server) claimLoop() {
+	defer s.wg.Done()
+	s.claim(true)
+	t := time.NewTicker(s.o.ClaimEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-t.C:
+			s.claim(false)
+		}
+	}
+}
+
+func (s *Server) claim(reclaimOwn bool) {
+	authzs, orders, err := s.st.ClaimWork(s.id, s.o.Now(), s.o.Lease, reclaimOwn)
 	if err != nil {
-		s.o.Logger.Error("resume: listing validations", "err", err)
+		s.o.Logger.Error("claiming unfinished work", "err", err)
 	}
 	for _, z := range authzs {
 		acct, err := s.st.AccountByID(z.AccountID)
@@ -145,27 +180,23 @@ func (s *Server) resume() {
 			if err != nil {
 				continue
 			}
-			s.o.Logger.Info("resuming validation", "domain", z.Identifier)
+			s.o.Logger.Info("resuming validation", "domain", z.Identifier, "replica", s.id)
 			s.wg.Add(1)
-			go func(zid, cid, typ, domain, token string) {
+			go func(zid, cid, typ, domain, token, lease string) {
 				defer s.wg.Done()
-				s.validate(zid, cid, typ, domain, token, keyAuth)
-			}(z.ID, c.ID, c.Type, z.Identifier, c.Token)
+				s.validate(zid, cid, typ, domain, token, keyAuth, lease)
+			}(z.ID, c.ID, c.Type, z.Identifier, c.Token, z.Lease.Token)
 		}
 	}
-	orders, err := s.st.ProcessingOrders()
-	if err != nil {
-		s.o.Logger.Error("resume: listing issuances", "err", err)
-	}
 	for _, o := range orders {
-		s.o.Logger.Info("resuming issuance", "names", o.Identifiers)
+		s.o.Logger.Info("resuming issuance", "names", o.Identifiers, "replica", s.id)
 		s.wg.Add(1)
-		go func(id string) {
+		go func(id, lease string) {
 			defer s.wg.Done()
-			if p := s.issue(id); p != nil {
+			if p := s.issue(id, lease); p != nil {
 				s.o.Logger.Error("resumed issuance failed", "order", id, "err", p)
 			}
-		}(o.ID)
+		}(o.ID, o.Lease.Token)
 	}
 }
 

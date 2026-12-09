@@ -31,6 +31,8 @@ func Run(t *testing.T, open Opener) {
 	t.Run("sweep and counts", func(t *testing.T) { sweep(t, open) })
 	t.Run("certificates", func(t *testing.T) { certificates(t, open) })
 	t.Run("one winner under contention", func(t *testing.T) { contention(t, open) })
+	t.Run("leases on unfinished work", func(t *testing.T) { leases(t, open) })
+	t.Run("concurrent claims split the work", func(t *testing.T) { concurrentClaims(t, open) })
 }
 
 func notFound(t *testing.T, what string, err error) {
@@ -251,5 +253,89 @@ func contention(t *testing.T, open Opener) {
 	wg.Wait()
 	if wins.Load() != 1 {
 		t.Fatalf("%d winners, want exactly 1", wins.Load())
+	}
+}
+
+// processingWork makes n authorizations with a challenge being validated
+// and n orders being issued.
+func processingWork(t *testing.T, st acme.Store, n int) {
+	t.Helper()
+	for range n {
+		if _, err := st.NewAuthz(store.Authz{AccountID: "a", Identifier: "w.test", Status: store.StatusPending, Expires: now.Add(time.Hour),
+			Challenges: []store.Challenge{{Type: "http-01", Token: "t", Status: store.StatusProcessing}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.NewOrder(store.Order{AccountID: "a", Status: store.StatusProcessing, Expires: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = st.NewOrder(store.Order{AccountID: "a", Status: store.StatusReady, Expires: now.Add(time.Hour)}) // not work
+}
+
+func leases(t *testing.T, open Opener) {
+	st, _ := open(t)
+	processingWork(t, st, 2)
+	const lease = 20 * time.Second
+	zs, os, err := st.ClaimWork("A", now, lease, false)
+	if err != nil || len(zs) != 2 || len(os) != 2 {
+		t.Fatalf("A claims: %d authorizations, %d orders, %v; want 2 and 2", len(zs), len(os), err)
+	}
+	for _, z := range zs {
+		if z.Lease.Owner != "A" || z.Lease.Token == "" || !z.Lease.Until.Equal(now.Add(lease)) {
+			t.Fatalf("lease %+v", z.Lease)
+		}
+		if got, _ := st.Authz(z.ID); got.Lease != z.Lease {
+			t.Fatalf("the lease must be stored: %+v vs %+v", got.Lease, z.Lease)
+		}
+	}
+	if zs, os, _ := st.ClaimWork("B", now.Add(time.Second), lease, false); len(zs)+len(os) != 0 {
+		t.Fatal("an unexpired lease of another replica must not be claimed")
+	}
+	if zs, os, _ := st.ClaimWork("A", now.Add(time.Second), lease, false); len(zs)+len(os) != 0 {
+		t.Fatal("a replica's own unexpired lease is claimed only on request (at start)")
+	}
+	zs2, os2, _ := st.ClaimWork("A", now.Add(time.Second), lease, true)
+	if len(zs2) != 2 || len(os2) != 2 || zs2[0].Lease.Token == zs[0].Lease.Token && zs2[1].Lease.Token == zs[1].Lease.Token {
+		t.Fatal("reclaiming its own work at start gives a replica the work, with new tokens")
+	}
+	zs3, os3, _ := st.ClaimWork("B", now.Add(time.Minute), lease, false)
+	if len(zs3) != 2 || len(os3) != 2 || zs3[0].Lease.Owner != "B" {
+		t.Fatal("expired leases go to whoever claims them")
+	}
+}
+
+func concurrentClaims(t *testing.T, open Opener) {
+	st, _ := open(t)
+	processingWork(t, st, 10)
+	var mu sync.Mutex
+	seen := map[string]string{}
+	var wg sync.WaitGroup
+	for _, owner := range []string{"A", "B", "C"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			zs, os, err := st.ClaimWork(owner, now, time.Minute, false)
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, z := range zs {
+				if prev, dup := seen[z.ID]; dup {
+					t.Errorf("authorization %s claimed by %s and %s", z.ID, prev, owner)
+				}
+				seen[z.ID] = owner
+			}
+			for _, o := range os {
+				if prev, dup := seen[o.ID]; dup {
+					t.Errorf("order %s claimed by %s and %s", o.ID, prev, owner)
+				}
+				seen[o.ID] = owner
+			}
+		}()
+	}
+	wg.Wait()
+	if len(seen) != 20 {
+		t.Fatalf("%d of 20 items claimed", len(seen))
 	}
 }
