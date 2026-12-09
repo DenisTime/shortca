@@ -14,6 +14,7 @@ WORK=$ROOT/.demo
 CERT_MANAGER=${CERT_MANAGER:-v1.21.3}
 CHAOS_MINUTES=${CHAOS_MINUTES:-6}
 CONTOUR=${CONTOUR:-v1.33.8}
+CERTS="app wild" # app.demo.test through http-01, *.demo.test through dns-01
 
 k() { docker exec -i "$NODE" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -50,6 +51,25 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
   k -n kube-system rollout restart deploy/coredns >/dev/null
   k -n kube-system rollout status deploy/coredns --timeout=120s >/dev/null
 
+  log "BIND for demo.test (dns-01): a fresh TSIG key for it and for cert-manager's rfc2136 solver"
+  tsig=$(head -c 32 /dev/urandom | base64 -w0)
+  k create namespace dns --dry-run=client -o yaml | k apply -f - >/dev/null
+  # kubectl runs inside the node, so the file content goes in as a literal.
+  k -n dns create secret generic bind-tsig --from-literal=tsig.conf="key \"acme-key\" { algorithm hmac-sha256; secret \"$tsig\"; };" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n cert-manager create secret generic bind-tsig-cm --from-literal=secret="$tsig" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k apply -f - <"$ROOT/hack/kind/bind.yaml" >/dev/null
+  k -n dns rollout status deploy/bind --timeout=180s >/dev/null
+  bind_ip=$(k -n dns get svc bind -o jsonpath='{.spec.clusterIP}')
+  # The demo.test zone is not delegated anywhere, so cert-manager's
+  # propagation check must ask BIND directly.
+  if ! k -n cert-manager get deploy cert-manager -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q dns01-recursive-nameservers-only; then
+    k -n cert-manager patch deploy cert-manager --type=json -p "[
+      {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--dns01-recursive-nameservers-only\"},
+      {\"op\":\"add\",\"path\":\"/spec/template/spec/containers/0/args/-\",\"value\":\"--dns01-recursive-nameservers=$bind_ip:53\"}]" >/dev/null
+    k -n cert-manager rollout status deploy/cert-manager --timeout=180s >/dev/null
+  fi
+
   log "External Account Binding: a fresh key for shortca (--require-eab) and for cert-manager's ClusterIssuer"
   eab=$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')
   k create namespace shortca --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -62,27 +82,35 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
   k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root.pem"
   bundle=$(base64 -w0 <"$WORK/root.pem")
   for _ in $(seq 1 30); do
-    sed "s|ROOT_CA_BUNDLE|$bundle|" "$ROOT/hack/kind/issuer.yaml" | k apply -f - >/dev/null 2>&1 && break
+    sed -e "s|ROOT_CA_BUNDLE|$bundle|" -e "s|BIND_ADDRESS|$bind_ip:53|" "$ROOT/hack/kind/issuer.yaml" | k apply -f - >/dev/null 2>&1 && break
     sleep 3 # the cert-manager webhook may still be starting
   done
-  log "waiting for the first certificate"
-  k -n demo wait --for=condition=Ready certificate/app --timeout=300s >/dev/null
-  log "ready: $(k -n demo get certificate app -o jsonpath='revision {.status.revision}, notAfter {.status.notAfter}')"
+  log "waiting for the first certificates: app.demo.test (http-01) and *.demo.test (dns-01)"
+  for c in $CERTS; do
+    k -n demo wait --for=condition=Ready "certificate/$c" --timeout=300s >/dev/null
+    log "ready: $c, $(k -n demo get certificate "$c" -o jsonpath='revision {.status.revision}, notAfter {.status.notAfter}')"
+  done
 }
 
 chaos() {
-  local start end now next_kill=0 kills=0 expired=0 rev0 rev1 notafter
-  rev0=$(k -n demo get certificate app -o jsonpath='{.status.revision}')
+  local start end now next_kill=0 kills=0 ok=1 c notafter
+  declare -A rev0 expired
+  for c in $CERTS; do
+    rev0[$c]=$(k -n demo get certificate "$c" -o jsonpath='{.status.revision}')
+    expired[$c]=0
+  done
   start=$(date +%s)
   end=$((start + CHAOS_MINUTES * 60))
   log "chaos for $CHAOS_MINUTES minutes: the shortca process is SIGKILLed every 60s"
   while [ "$(date +%s)" -lt "$end" ]; do
     now=$(date +%s)
-    notafter=$(k -n demo get certificate app -o jsonpath='{.status.notAfter}')
-    if [ "$(date -d "$notafter" +%s)" -le "$now" ]; then
-      expired=$((expired + 1))
-      log "EXPIRED: the certificate's notAfter $notafter is in the past"
-    fi
+    for c in $CERTS; do
+      notafter=$(k -n demo get certificate "$c" -o jsonpath='{.status.notAfter}')
+      if [ "$(date -d "$notafter" +%s)" -le "$now" ]; then
+        expired[$c]=$(( ${expired[$c]} + 1 ))
+        log "EXPIRED: $c's notAfter $notafter is in the past"
+      fi
+    done
     if [ "$now" -ge "$next_kill" ]; then
       # A crash, not a shutdown: SIGKILL, so nothing in flight gets to finish
       # (deleting the pod would send SIGTERM and let shortca stop gracefully).
@@ -91,25 +119,26 @@ chaos() {
       if docker exec "$NODE" pkill -9 -f '^/shortca serve'; then
         k -n shortca delete pod -l app=shortca --wait=false >/dev/null
         kills=$((kills + 1))
-        log "killed shortca (#$kills); certificate revision $(k -n demo get certificate app -o jsonpath='{.status.revision}'), notAfter $notafter"
+        log "killed shortca (#$kills); revisions: app $(k -n demo get certificate app -o jsonpath='{.status.revision}'), wild $(k -n demo get certificate wild -o jsonpath='{.status.revision}')"
       fi
       next_kill=$((now + 60))
     fi
     sleep 5
   done
   k -n shortca rollout status deploy/shortca --timeout=120s >/dev/null
-  rev1=$(k -n demo get certificate app -o jsonpath='{.status.revision}')
   k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root-after.pem"
-  k -n demo get secret app-tls -o jsonpath='{.data.tls\.crt}' | base64 -d >"$WORK/app.pem"
-  awk 'BEGIN{n=0} /BEGIN CERT/{n++} {print > ("'"$WORK"'/app-" n ".pem")}' "$WORK/app.pem"
-  openssl verify -CAfile "$WORK/root.pem" -untrusted "$WORK/app-2.pem" "$WORK/app-1.pem" >/dev/null
-  log "summary: CA killed $kills times; revisions $rev0 -> $rev1 ($((rev1 - rev0)) renewals); expired observations: $expired"
-  log "the served chain verifies against the original root: yes"
-  local ok=1
-  [ "$expired" -eq 0 ] || { log "FAIL: the certificate expired during chaos"; ok=0; }
-  [ $((rev1 - rev0)) -ge 3 ] || { log "FAIL: fewer than 3 renewals"; ok=0; }
   cmp -s "$WORK/root.pem" "$WORK/root-after.pem" || { log "FAIL: the root changed across restarts"; ok=0; }
-  [ "$ok" -eq 1 ] && log "PASS: never expired, kept renewing, same root"
+  for c in $CERTS; do
+    local rev1
+    rev1=$(k -n demo get certificate "$c" -o jsonpath='{.status.revision}')
+    k -n demo get secret "$c-tls" -o jsonpath='{.data.tls\.crt}' | base64 -d >"$WORK/$c.pem"
+    awk 'BEGIN{n=0} /BEGIN CERT/{n++} {print > ("'"$WORK"'/'"$c"'-" n ".pem")}' "$WORK/$c.pem"
+    openssl verify -CAfile "$WORK/root.pem" -untrusted "$WORK/$c-2.pem" "$WORK/$c-1.pem" >/dev/null || { log "FAIL: $c's chain does not verify"; ok=0; }
+    log "summary $c: CA killed $kills times; revisions ${rev0[$c]} -> $rev1 ($(( rev1 - ${rev0[$c]} )) renewals); expired observations: ${expired[$c]}"
+    [ "${expired[$c]}" -eq 0 ] || { log "FAIL: $c expired during chaos"; ok=0; }
+    [ $(( rev1 - ${rev0[$c]} )) -ge 3 ] || { log "FAIL: $c renewed fewer than 3 times"; ok=0; }
+  done
+  [ "$ok" -eq 1 ] && log "PASS: both certificates never expired, kept renewing, chains verify against the same root"
   [ "$ok" -eq 1 ]
 }
 

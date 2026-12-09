@@ -16,6 +16,18 @@ spec:
         name: shortca-eab-hmac
         key: secret
     solvers:
+      # A wildcard can only be proven with dns-01: cert-manager writes the
+      # TXT record into BIND with an RFC 2136 update signed by a TSIG key.
+      - selector:
+          dnsNames: ["*.demo.test"]
+        dns01:
+          rfc2136:
+            nameserver: BIND_ADDRESS
+            tsigKeyName: acme-key
+            tsigAlgorithm: HMACSHA256
+            tsigSecretSecretRef:
+              name: bind-tsig-cm
+              key: secret
       - http01:
           ingress:
             ingressClassName: contour
@@ -35,6 +47,23 @@ metadata:
 spec:
   secretName: app-tls
   dnsNames: [app.demo.test]
+  duration: 1h
+  renewBefore: 58m
+  privateKey:
+    rotationPolicy: Always
+  issuerRef:
+    name: shortca
+    kind: ClusterIssuer
+---
+# The same renewal rhythm for a wildcard, through dns-01.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wild
+  namespace: demo
+spec:
+  secretName: wild-tls
+  dnsNames: ["*.demo.test"]
   duration: 1h
   renewBefore: 58m
   privateKey:

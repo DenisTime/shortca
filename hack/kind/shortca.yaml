@@ -46,6 +46,7 @@ spec:
             - --lifetime=1h
             - --require-eab
             - --eab-keys=/eab/keys
+            - --dns-resolver=bind.dns.svc.cluster.local:53
           ports:
             - containerPort: 14000
           readinessProbe:

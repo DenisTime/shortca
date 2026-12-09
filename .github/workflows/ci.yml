@@ -37,4 +37,4 @@ jobs:
           go-version-file: go.mod
       - run: go install sigs.k8s.io/kind@v0.33.0
       - run: hack/kind-demo.sh up
-      - run: CHAOS_MINUTES=5 hack/kind-demo.sh chaos
+      - run: CHAOS_MINUTES=8 hack/kind-demo.sh chaos

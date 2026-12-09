@@ -14,21 +14,22 @@ with `golang.org/x/crypto/acme`. It is built and tested around one claim: **you 
 middle of renewals, repeatedly, and no client ever holds an expired certificate.**
 
 ```
-23:58:22  chaos for 6 minutes: the shortca process is SIGKILLed every 60s
-23:58:23  killed shortca (#1); certificate revision 1, notAfter 2026-12-09T00:57:10Z
-23:59:25  killed shortca (#2); certificate revision 1, notAfter 2026-12-09T00:57:10Z
-00:00:27  killed shortca (#3); certificate revision 2, notAfter 2026-12-09T00:58:32Z
-00:01:28  killed shortca (#4); certificate revision 3, notAfter 2026-12-09T00:59:53Z
-00:02:30  killed shortca (#5); certificate revision 4, notAfter 2026-12-09T01:01:14Z
-00:03:32  killed shortca (#6); certificate revision 4, notAfter 2026-12-09T01:01:14Z
-00:04:24  summary: CA killed 6 times; revisions 1 -> 5 (4 renewals); expired observations: 0
-00:04:24  the served chain verifies against the original root: yes
-00:04:24  PASS: never expired, kept renewing, same root
+00:36:19  chaos for 6 minutes: the shortca process is SIGKILLed every 60s
+00:36:19  killed shortca (#1); revisions: app 1, wild 1
+00:37:23  killed shortca (#2); revisions: app 2, wild 1
+00:38:27  killed shortca (#3); revisions: app 3, wild 2
+00:39:27  killed shortca (#4); revisions: app 3, wild 2
+00:40:31  killed shortca (#5); revisions: app 4, wild 3
+00:41:36  killed shortca (#6); revisions: app 5, wild 3
+00:42:24  summary app: CA killed 6 times; revisions 1 -> 6 (5 renewals); expired observations: 0
+00:42:24  summary wild: CA killed 6 times; revisions 1 -> 4 (3 renewals); expired observations: 0
+00:42:24  PASS: both certificates never expired, kept renewing, chains verify against the same root
 ```
 
-That is cert-manager in a kind cluster renewing a 1-hour certificate every minute or two, through real
-HTTP-01 validation via Contour and with External Account Binding required, while the shortca process is
-SIGKILLed every 60 seconds. It runs in CI on
+That is cert-manager in a kind cluster renewing two 1-hour certificates every minute or two, with External
+Account Binding required, while the shortca process is SIGKILLed every 60 seconds: `app.demo.test` through
+real HTTP-01 validation via Contour, and `*.demo.test` through `dns-01`, with the TXT records written into
+BIND by cert-manager's RFC 2136 solver. It runs in CI on
 every push to main and every pull request.
 
 ## What the testing found
@@ -95,6 +96,7 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
 | **Rejections** | Raw hand-signed JWS requests: a replayed nonce, a URL for another endpoint, `jwk` where `kid` is required and the reverse, an unknown account, an alg/key mismatch, finalizing before ready, a CSR naming something extra, wildcard and IP identifiers, validity windows longer than the maximum. The JOSE parser's own tests add an unknown `crit`, trailing data, case-variant member names and oversized RSA keys. |
 | **External Account Binding** | `x/crypto/acme` registers with a valid binding. Refused: no binding when one is required, an unknown key ID, the wrong HMAC key, `alg: none` or a signature algorithm, the URL of another endpoint, and a valid binding carrying someone else's key (mutation-checked). Revocation by an account authorized for only some of the names, or with expired authorizations, is refused too. |
 | **Hostile HTTP-01** | A wrong body, a 404, a 2 MB body, a redirect loop, a redirect to another port, a redirect off the challenge path, a responder that never answers. Each marks the challenge and order invalid. Errors carry neither the redirect target nor the raw network error. |
+| **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME all validate. A wrong value, NXDOMAIN and a resolver that never answers fail within the timeout, with errors that name no resolver. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
 | **Chaos (kind + cert-manager)** | The run above. It asserts at least 3 renewals, no expired certificate, the same root, and a served chain that verifies against it. With `renewBefore: 58m`, the renewal count is the real signal. |
@@ -109,11 +111,12 @@ comparison, the issuance resume or the rotation recovery makes the suite fail.
 | directory, `newNonce`, `newAccount` (including `onlyReturnExisting`), account update and deactivation | ✓ |
 | External Account Binding (HS256/384/512), optionally required (`externalAccountRequired`) | ✓ |
 | JWS: ES256, ES384, RS256, EdDSA; `jwk`/`kid` rules; `url` binding; single-use nonces; `badSignatureAlgorithm` with `algorithms` | ✓ |
-| `newOrder` (DNS identifiers, `notBefore`/`notAfter`), orders list, authorizations and their deactivation, `http-01` | ✓ |
+| `newOrder` (DNS identifiers and wildcards, `notBefore`/`notAfter`), orders list, authorizations and their deactivation | ✓ |
+| `http-01`, and `dns-01` (the only challenge for a wildcard); one validation per authorization at a time | ✓ |
 | `finalize` with CSR policy: exactly the order's names; P-256, P-384, Ed25519, or RSA of 2048 to 4096 bits | ✓ |
 | certificate download (PEM chain), `revokeCert` (by the ordering account, by any account holding valid authorizations for every name, or with the certificate's key) | ✓ |
 | ACME Renewal Information `renewalInfo` (RFC 9773); a revoked certificate is told to renew now | ✓ |
-| `dns-01`, `tls-alpn-01`, wildcards, key rollover | not yet |
+| `tls-alpn-01`, key rollover | not yet |
 
 ## Try it
 
@@ -125,6 +128,10 @@ shortca root  --state ./state > root.pem       # the CA is created on first use;
 shortca serve --state ./state --tls-names ca.internal --lifetime 24h --require-eab --eab-keys eab-keys
 # ACME directory: https://ca.internal:14000/directory
 ```
+
+For `dns-01` (and so for wildcards), shortca looks up `_acme-challenge.<name>` TXT records. Point
+`--dns-resolver host:port` at the zone's authoritative server: a caching resolver may still hold the "no such
+record" answer from before the record was published.
 
 shortca serves HTTPS with a certificate from its own CA, renewed in place. To serve one managed elsewhere
 (cert-manager writing a Secret, say), pass `--tls-cert` and `--tls-key`: the files are re-read every 30
@@ -152,7 +159,9 @@ spec:
 ```
 
 `hack/kind-demo.sh up && hack/kind-demo.sh chaos` builds the whole demo locally: kind, Contour (pinned),
-cert-manager, and shortca on a persistent volume, with External Account Binding required.
+cert-manager, and shortca on a persistent volume, with External Account Binding required. It also runs BIND as
+the authoritative server for `demo.test`, so a `*.demo.test` certificate renews through `dns-01`: cert-manager's
+RFC 2136 solver writes the TXT records with a TSIG-signed update, and shortca reads them from BIND.
 
 ## Security model
 
@@ -190,6 +199,6 @@ because shortca rotates its own intermediate. Protect that volume like the CA it
   - CRL or OCSP (revocations are recorded and reflected in ARI; short lifetimes are the revocation story);
   - more than one replica (state is a local directory).
 - **Not automated:** replacing the root itself, which is valid for 10 years.
-- **Roadmap:** `dns-01`, a database backend for high availability, and ARI-driven renewal in the demo.
+- **Roadmap:** a database backend for high availability, and ARI-driven renewal in the demo.
 
 MIT licensed.

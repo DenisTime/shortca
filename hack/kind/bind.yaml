@@ -1,0 +1,88 @@
+# BIND 9, authoritative for demo.test, accepting dynamic updates (RFC 2136)
+# signed with the TSIG key "acme-key": cert-manager's rfc2136 solver writes
+# the dns-01 TXT records here, and shortca validates against it
+# (--dns-resolver). hack/kind-demo.sh creates the Secret bind-tsig.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dns
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bind
+  namespace: dns
+data:
+  named.conf: |
+    options {
+      directory "/var/cache/bind";
+      listen-on { any; };
+      listen-on-v6 { none; };
+      allow-query { any; };
+      recursion no;
+    };
+    include "/etc/bind/tsig/tsig.conf";
+    zone "demo.test" {
+      type primary;
+      file "/var/lib/bind/demo.test.zone";
+      allow-update { key "acme-key"; };
+    };
+  demo.test.zone: |
+    $TTL 30
+    @  IN SOA ns.demo.test. hostmaster.demo.test. (1 60 60 3600 30)
+    @  IN NS  ns.demo.test.
+    ns IN A   127.0.0.1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bind
+  namespace: dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: bind}
+  template:
+    metadata:
+      labels: {app: bind}
+    spec:
+      initContainers:
+        - name: zone # dynamic updates need a writable zone file
+          image: internetsystemsconsortium/bind9:9.20
+          command: [sh, -c, "cp /config/demo.test.zone /var/lib/bind/"]
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: zones, mountPath: /var/lib/bind}
+      containers:
+        - name: bind
+          image: internetsystemsconsortium/bind9:9.20
+          command: [/usr/sbin/named, -g, -c, /config/named.conf]
+          ports:
+            - {containerPort: 53, protocol: UDP}
+            - {containerPort: 53, protocol: TCP}
+          readinessProbe:
+            tcpSocket: {port: 53}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: tsig, mountPath: /etc/bind/tsig}
+            - {name: zones, mountPath: /var/lib/bind}
+            - {name: cache, mountPath: /var/cache/bind}
+      volumes:
+        - name: config
+          configMap: {name: bind}
+        - name: tsig
+          secret: {secretName: bind-tsig}
+        - {name: zones, emptyDir: {}}
+        - {name: cache, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bind
+  namespace: dns
+spec:
+  selector: {app: bind}
+  ports:
+    - {name: dns-udp, port: 53, protocol: UDP}
+    - {name: dns-tcp, port: 53, protocol: TCP}
