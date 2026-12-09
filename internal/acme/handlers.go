@@ -320,6 +320,15 @@ func (s *Server) liveAuthz(id string) (store.Authz, error) {
 	return z, nil
 }
 
+// authzName is the name an authorization proves: "*.<identifier>" for a
+// wildcard.
+func authzName(z store.Authz) string {
+	if z.Wildcard {
+		return "*." + z.Identifier
+	}
+	return z.Identifier
+}
+
 // refreshOrder moves a pending order to ready or invalid from its
 // authorizations' states. Statuses only move forward, so reading the
 // authorizations first and then updating is safe.
@@ -337,9 +346,9 @@ func (s *Server) refreshOrder(id string) (store.Order, error) {
 		case err != nil:
 			all, invalid = false, "an authorization expired"
 		case z.Status == store.StatusInvalid:
-			all, invalid = false, "authorization for "+z.Identifier+" failed"
+			all, invalid = false, "authorization for "+authzName(z)+" failed"
 		case z.Status == store.StatusDeactivated:
-			all, invalid = false, "authorization for "+z.Identifier+" was deactivated"
+			all, invalid = false, "authorization for "+authzName(z)+" was deactivated"
 		case z.Status != store.StatusValid:
 			all = false
 		}
@@ -617,7 +626,7 @@ func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth, leaseTo
 	if ve, ok := err.(*validationError); ok {
 		cause = ve.cause
 	}
-	s.o.Logger.Info("http-01", "domain", domain, "ok", err == nil, "err", err, "cause", cause)
+	s.o.Logger.Info("validation", "type", typ, "domain", domain, "ok", err == nil, "err", err, "cause", cause)
 }
 
 // --- finalization, download, revocation ---

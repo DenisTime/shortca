@@ -69,6 +69,7 @@ type env struct {
 	ca    *ca.CA
 	resp  *responder
 	clock *testClock
+	dns   *dnsServer // when the test uses one
 }
 
 // testClock is the server's clock in tests: real time plus an offset a test

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 )
 
@@ -23,8 +24,9 @@ import (
 func (s *Server) dns01(ctx context.Context, domain, keyAuth string) error {
 	ctx, cancel := context.WithTimeout(ctx, s.validateTimeout)
 	defer cancel()
-	r := net.DefaultResolver
+	r, server := net.DefaultResolver, "the system resolver"
 	if addr := s.o.DNSResolver; addr != "" {
+		server = addr
 		r = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
@@ -33,6 +35,10 @@ func (s *Server) dns01(ctx context.Context, domain, keyAuth string) error {
 	name := "_acme-challenge." + domain
 	records, err := r.LookupTXT(ctx, name+".") // fully qualified: no search domains
 	if err != nil {
+		// The cause (for the log only) names the server actually asked:
+		// the error Go builds names the system resolver even when the
+		// Dial override sent the query elsewhere.
+		err = fmt.Errorf("asking %s: %w", server, err)
 		var de *net.DNSError
 		switch {
 		case errors.As(err, &de) && de.IsNotFound:

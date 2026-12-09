@@ -381,3 +381,13 @@ func TestServeWithDatabase(t *testing.T) {
 		t.Fatalf("serve on the database: %v, exit %d", err, code)
 	}
 }
+
+// A --dns-resolver without a port fails at start, not at every dns-01 check.
+func TestDNSResolverFlag(t *testing.T) {
+	var stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--dns-resolver", "127.0.0.1"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--dns-resolver") {
+		t.Fatalf("exit %d, %q", code, stderr.String())
+	}
+}

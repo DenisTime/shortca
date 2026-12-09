@@ -1,16 +1,19 @@
 package acme
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -355,5 +358,114 @@ func TestLateResultDoesNotReviveDeactivatedAuthz(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if got := r.postGet(o.AuthzURLs[0]); got["status"] != "deactivated" {
 		t.Fatalf("a late validation result revived the deactivated authorization: %v", got["status"])
+	}
+}
+
+// syncBuffer is a log sink the validation goroutines can write to.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+// dnsChallenge orders name, posts its dns-01 challenge and waits for the
+// authorization to settle; it returns the order and the WaitAuthorization error.
+func dnsChallenge(t *testing.T, e *env, name string) (*xacme.Order, error) {
+	t.Helper()
+	c, _ := registered(t, e)
+	ctx := context.Background()
+	o, err := c.AuthorizeOrder(ctx, xacme.DomainIDs(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	for _, ch := range z.Challenges {
+		if ch.Type == "dns-01" {
+			rec, _ := c.DNS01ChallengeRecord(ch.Token)
+			e.dns.setTXT("_acme-challenge."+z.Identifier.Value+".", rec)
+			if _, err := c.Accept(ctx, ch); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err = c.WaitAuthorization(wctx, o.AuthzURLs[0])
+	got, _ := c.GetOrder(ctx, o.URI)
+	return got, err
+}
+
+// Final review minors: SERVFAIL fails the validation with a coarse error;
+// a truncated UDP answer is retried over TCP; the logs carry the challenge
+// type and the resolver that answered.
+func TestDNS01ServfailTruncationAndLogs(t *testing.T) {
+	var logs syncBuffer
+	d := newDNSServer(t)
+	st, _ := store.Open(t.TempDir())
+	e := envOn(t, st, func(o *Options) {
+		o.DNSResolver = d.addr
+		o.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	})
+	e.dns = d
+
+	d.set(func(d *dnsServer) { d.servfail["_acme-challenge.sf.test."] = true })
+	if _, err := dnsChallenge(t, e, "sf.test"); err == nil || !strings.Contains(err.Error(), "lookup") || strings.Contains(err.Error(), "127.0.0.1") {
+		t.Errorf("SERVFAIL: %v, want a coarse lookup failure", err)
+	}
+	if l := logs.String(); !strings.Contains(l, "type=dns-01") || !strings.Contains(l, d.addr) {
+		t.Errorf("the validation log must name the challenge type and the resolver:\n%s", l)
+	}
+
+	d.set(func(d *dnsServer) { d.truncate["_acme-challenge.tc.test."] = true })
+	if _, err := dnsChallenge(t, e, "tc.test"); err != nil {
+		t.Errorf("a truncated answer must be retried over TCP: %v", err)
+	}
+	d.mu.Lock()
+	used := d.tcpUsed
+	d.mu.Unlock()
+	if used == 0 {
+		t.Error("the TCP retry never happened")
+	}
+}
+
+// The reverse of TestOneValidationPerAuthorization: dns-01 first, then
+// http-01 stays pending.
+func TestOneValidationPerAuthorizationDNSFirst(t *testing.T) {
+	d := newDNSServer(t)
+	d.setStall(true)
+	st, _ := store.Open(t.TempDir())
+	e := envOn(t, st, func(o *Options) { o.DNSResolver = d.addr })
+	_, r := registered(t, e)
+	_, o, _ := r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"a.test"}]}`))
+	z := r.postGet(o["authorizations"].([]any)[0].(string))
+	urls := map[string]string{}
+	for _, c := range z["challenges"].([]any) {
+		m := c.(map[string]any)
+		urls[m["type"].(string)] = m["url"].(string)
+	}
+	if _, m, _ := r.post(urls["dns-01"], r.nonce(), nil, []byte(`{}`)); m["status"] != "processing" {
+		t.Fatalf("dns-01: %v", m)
+	}
+	if _, m, _ := r.post(urls["http-01"], r.nonce(), nil, []byte(`{}`)); m["status"] != "pending" {
+		t.Fatalf("http-01 while dns-01 is processing: %v, want pending", m)
+	}
+}
+
+// A failed wildcard authorization is named as the wildcard in the order.
+func TestWildcardOrderErrorNamesWildcard(t *testing.T) {
+	d := newDNSServer(t)
+	st, _ := store.Open(t.TempDir())
+	e := envOn(t, st, func(o *Options) { o.DNSResolver = d.addr })
+	e.dns = d
+	d.set(func(d *dnsServer) { d.servfail["_acme-challenge.w.test."] = true })
+	o, _ := dnsChallenge(t, e, "*.w.test")
+	if o == nil || o.Error == nil || !strings.Contains(o.Error.Detail, "*.w.test") {
+		t.Fatalf("the order error must name *.w.test: %+v", o)
 	}
 }
