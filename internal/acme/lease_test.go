@@ -125,4 +125,14 @@ func TestReplicaTakesOverValidation(t *testing.T) {
 		t.Fatalf("B must not touch A's work while A's lease is valid: %+v", z)
 	}
 	waitStatus(t, stB, id, store.StatusValid, 5*time.Second)
+
+	// A comes back from a pause (not dead after all) and tries to finish
+	// its validation with its old lease token: refused.
+	a := New(c, stA, Options{BaseURL: "http://unused", HTTP01Address: rs.Listener.Addr().String(), ReplicaID: "A"})
+	defer a.Close()
+	z, _ := stA.Authz(id)
+	a.validate(id, z.Challenges[0].ID, "http-01", "lease.test", "tok-lease", "wrong-key-authorization", "t-A")
+	if z, _ := stA.Authz(id); z.Status != store.StatusValid || z.Challenges[0].Status != store.StatusValid {
+		t.Fatalf("A's late validation changed B's result: %+v", z)
+	}
 }

@@ -26,8 +26,9 @@ import (
 // never reach a client.
 type faultyStore struct {
 	Store
-	fail sync.Map // method name -> error
-	hold chan struct{}
+	fail    sync.Map // method name -> error
+	hold    chan struct{}
+	lastPut atomic.Value // the serial of the last PutCert
 }
 
 var errDBGone = errors.New("failed to connect to /tmp/secret/.s.PGSQL.5432: not accepting connections")
@@ -54,6 +55,7 @@ func (f *faultyStore) NewOrder(o store.Order) (store.Order, error) {
 }
 
 func (f *faultyStore) PutCert(serial, acct string, pem []byte, notAfter time.Time) error {
+	f.lastPut.Store(serial)
 	if f.hold != nil {
 		<-f.hold
 	}
@@ -250,5 +252,14 @@ func TestReplicaTakesOverIssuance(t *testing.T) {
 	leaf, _ := x509.ParseCertificate(res.ders[0])
 	if after, _ := pb.Order(id); after.CertSerial != byB.CertSerial || leaf.SerialNumber.Text(16) != byB.CertSerial {
 		t.Fatalf("the order's certificate changed after B issued it: B %s, now %s, A's client got %s", byB.CertSerial, after.CertSerial, leaf.SerialNumber.Text(16))
+	}
+	// A's own certificate, stored before its write was refused, is gone;
+	// the order's certificate (B's) is not.
+	aSerial, _ := fa.lastPut.Load().(string)
+	if _, err := pb.Cert(aSerial); aSerial == "" || !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("the overtaken replica's certificate %q must be deleted: %v", aSerial, err)
+	}
+	if _, err := pb.Cert(byB.CertSerial); err != nil {
+		t.Errorf("the order's certificate must stay: %v", err)
 	}
 }

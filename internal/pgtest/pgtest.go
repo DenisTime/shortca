@@ -9,13 +9,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -91,8 +95,13 @@ func setup() {
 		initErr = fmt.Errorf("initdb and pg_ctl not found")
 		return
 	}
+	reapStale(bin)
 	root, err := os.MkdirTemp("", "pgt") // short: Unix socket paths are limited to ~100 bytes
 	if err != nil {
+		initErr = err
+		return
+	}
+	if err := os.WriteFile(filepath.Join(root, "owner.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 		initErr = err
 		return
 	}
@@ -124,4 +133,27 @@ func findBin() string {
 		}
 	}
 	return ""
+}
+
+// reapStale stops and removes the clusters of test binaries that died
+// without cleaning up (a timeout, a kill): each cluster names its owner's
+// process ID in owner.pid. A cluster whose owner is alive, or whose owner
+// cannot be checked, is left alone.
+func reapStale(bin string) {
+	dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), "pgt*"))
+	for _, d := range dirs {
+		b, err := os.ReadFile(filepath.Join(d, "owner.pid"))
+		if err != nil {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		if err := syscall.Kill(pid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+			continue // alive (or another user's process): not ours to judge
+		}
+		_ = exec.Command(filepath.Join(bin, "pg_ctl"), "-D", filepath.Join(d, "data"), "-m", "immediate", "-s", "stop").Run()
+		_ = os.RemoveAll(d)
+	}
 }

@@ -27,10 +27,10 @@ import (
 	"github.com/DenisTime/shortca/internal/pgtest"
 )
 
-// lb is a round-robin load balancer for the HA test: a request whose
-// connection to a replica fails before any response (the replica is dead)
-// is tried on the next one, like a Kubernetes Service with a readiness
-// probe would route around a dead pod.
+// lb is a round-robin load balancer for the HA test. Like a Kubernetes
+// Service, it routes around a replica that refuses connections (dead), but
+// a request that reached a replica which then died is lost: 502, and the
+// ACME client retries it, as it would in a cluster.
 type lb struct {
 	backends []string
 	next     atomic.Uint64
@@ -52,8 +52,13 @@ func (l *lb) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req, _ := http.NewRequestWithContext(r.Context(), r.Method, "http://"+l.backends[k]+r.URL.RequestURI(), bytes.NewReader(body))
 		req.Header = r.Header.Clone()
 		resp, err := l.client.Do(req)
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" {
+			continue // the replica is down: the next one
+		}
 		if err != nil {
-			continue // dead replica: next
+			http.Error(w, "the replica died during the request", http.StatusBadGateway)
+			return
 		}
 		l.served[k].Add(1)
 		for h, v := range resp.Header {

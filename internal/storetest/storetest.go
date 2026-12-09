@@ -33,6 +33,84 @@ func Run(t *testing.T, open Opener) {
 	t.Run("one winner under contention", func(t *testing.T) { contention(t, open) })
 	t.Run("leases on unfinished work", func(t *testing.T) { leases(t, open) })
 	t.Run("concurrent claims split the work", func(t *testing.T) { concurrentClaims(t, open) })
+	t.Run("a claim takes at most 100 items", func(t *testing.T) { claimLimit(t, open) })
+	t.Run("one winner per authorization", func(t *testing.T) { authzContention(t, open) })
+	t.Run("one first revocation", func(t *testing.T) { revokeContention(t, open) })
+	t.Run("deleting a certificate", func(t *testing.T) { deleteCert(t, open) })
+}
+
+func claimLimit(t *testing.T, open Opener) {
+	st, _ := open(t)
+	processingWork(t, st, 120)
+	zs, os, err := st.ClaimWork("A", now, time.Minute, false)
+	if err != nil || len(zs) != 100 || len(os) != 100 {
+		t.Fatalf("first claim: %d authorizations, %d orders, %v; want 100 and 100", len(zs), len(os), err)
+	}
+	zs, os, _ = st.ClaimWork("B", now, time.Minute, false)
+	if len(zs) != 20 || len(os) != 20 {
+		t.Fatalf("second claim: %d and %d, want the remaining 20 and 20", len(zs), len(os))
+	}
+}
+
+func authzContention(t *testing.T, open Opener) {
+	st, _ := open(t)
+	z, _ := st.NewAuthz(store.Authz{AccountID: "a", Identifier: "c.test", Status: store.StatusPending, Expires: now.Add(time.Hour),
+		Challenges: []store.Challenge{{Type: "http-01", Token: "t", Status: store.StatusPending}}})
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if st.UpdateAuthz(z.ID, func(a *store.Authz) error {
+				if a.Challenges[0].Status != store.StatusPending {
+					return errors.New("lost")
+				}
+				time.Sleep(10 * time.Millisecond)
+				a.Challenges[0].Status = store.StatusProcessing
+				return nil
+			}) == nil {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("%d winners, want exactly 1", wins.Load())
+	}
+}
+
+func revokeContention(t *testing.T, open Opener) {
+	st, _ := open(t)
+	_ = st.PutCert("0bad", "a", []byte("PEM"), now.Add(time.Hour))
+	var first atomic.Int32
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if already, err := st.MarkRevoked("0bad"); err == nil && !already {
+				first.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if first.Load() != 1 {
+		t.Fatalf("%d first revocations, want exactly 1", first.Load())
+	}
+}
+
+func deleteCert(t *testing.T, open Opener) {
+	st, reopen := open(t)
+	_ = st.PutCert("0dd", "a", []byte("PEM"), now.Add(time.Hour))
+	if err := st.DeleteCert("0dd"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := reopen().Cert("0dd")
+	notFound(t, "deleted certificate", err)
+	if err := st.DeleteCert("0dd"); err != nil {
+		t.Errorf("deleting an absent certificate is not an error: %v", err)
+	}
 }
 
 func notFound(t *testing.T, what string, err error) {

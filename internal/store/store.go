@@ -705,6 +705,11 @@ func ValidatingNow(z Authz) bool {
 	return false
 }
 
+// ClaimLimit is the most authorizations, and the most orders, one ClaimWork
+// call takes: a restarted replica does not grab thousands of items only to
+// queue them behind its validation slots while their leases run out.
+const ClaimLimit = 100
+
 // ClaimWork leases unfinished work to owner (see acme.Store).
 func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, reclaimOwn bool) ([]Authz, []Order, error) {
 	s.mu.Lock()
@@ -712,6 +717,9 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 	var zs []Authz
 	var os []Order
 	for id, z := range s.authzs {
+		if len(zs) == ClaimLimit {
+			break
+		}
 		if z.Status != StatusPending || !ValidatingNow(*z) || !Claimable(z.Lease, owner, now, reclaimOwn) {
 			continue
 		}
@@ -724,6 +732,9 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 		zs = append(zs, s.copyAuthz(&c))
 	}
 	for id, o := range s.orders {
+		if len(os) == ClaimLimit {
+			break
+		}
 		if o.Status != StatusProcessing || !Claimable(o.Lease, owner, now, reclaimOwn) {
 			continue
 		}
@@ -736,4 +747,16 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 		os = append(os, copyOrder(&c))
 	}
 	return zs, os, nil
+}
+
+// DeleteCert removes a certificate; an absent one is not an error (its
+// index entry, if any, is dropped by the next prune).
+func (s *Store) DeleteCert(serial string) error {
+	if !serialRE.MatchString(serial) {
+		return fmt.Errorf("bad serial %q", serial)
+	}
+	if err := os.Remove(filepath.Join(s.dir, "certs", serial+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }

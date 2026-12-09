@@ -421,7 +421,7 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 	var os []store.Order
 	err := s.tx(func(c context.Context, tx pgx.Tx) error {
 		zs, os = nil, nil
-		const cond = "(lease_until <= $1 OR ($3 AND lease_owner = $2)) FOR UPDATE SKIP LOCKED"
+		cond := fmt.Sprintf("(lease_until <= $1 OR ($3 AND lease_owner = $2)) LIMIT %d FOR UPDATE SKIP LOCKED", store.ClaimLimit)
 		rows, err := tx.Query(c, "SELECT data FROM authzs WHERE processing AND status = 'pending' AND "+cond, now, owner, reclaimOwn)
 		if err != nil {
 			return err
@@ -483,5 +483,16 @@ func writeAuthz(c context.Context, tx pgx.Tx, z store.Authz) error {
 	}
 	_, err = tx.Exec(c, "UPDATE authzs SET status = $2, expires = $3, processing = $4, lease_owner = $5, lease_until = $6, data = $7 WHERE id = $1",
 		z.ID, z.Status, z.Expires, store.ValidatingNow(z), z.Lease.Owner, z.Lease.Until, b)
+	return err
+}
+
+// DeleteCert removes a certificate; an absent one is not an error.
+func (s *Store) DeleteCert(serial string) error {
+	if !serialRE.MatchString(serial) {
+		return fmt.Errorf("bad serial %q", serial)
+	}
+	c, cancel := ctx()
+	defer cancel()
+	_, err := s.pool.Exec(c, "DELETE FROM certs WHERE serial = $1", serial)
 	return err
 }

@@ -46,6 +46,8 @@ type Store interface {
 	PutCert(serial, accountID string, pemChain []byte, notAfter time.Time) error
 	Cert(serial string) (store.CertRecord, error)
 	MarkRevoked(serial string) (already bool, err error)
+	// DeleteCert removes a certificate; an absent one is not an error.
+	DeleteCert(serial string) error
 	PruneCerts(before time.Time) (int, error)
 }
 

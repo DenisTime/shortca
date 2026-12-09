@@ -752,6 +752,12 @@ func (s *Server) issue(orderID, token string) *problem {
 		return nil
 	}); err != nil {
 		if errors.Is(err, errLeaseLost) {
+			// This certificate was stored but will never be served: the
+			// order carries the other replica's. Delete it (never the
+			// order's own).
+			if cur, err := s.st.Order(o.ID); err == nil && cur.CertSerial != serial {
+				_ = s.st.DeleteCert(serial)
+			}
 			return newProblem(http.StatusConflict, "serverInternal", "the order was taken over by another replica")
 		}
 		// Left in "processing" with its CSR and lease: when the lease
