@@ -30,6 +30,7 @@ type Options struct {
 	Lifetime      time.Duration // default certificate lifetime (default 24h)
 	MaxLifetime   time.Duration // longest validity a client may request (default 7 days)
 	HTTP01Address string        // test clusters: dial this host:port for every HTTP-01 check
+	DNSResolver   string        // dns-01 lookups go to this host:port (best: the authoritative server); empty = the system resolver
 	Now           func() time.Time
 	Logger        *slog.Logger
 

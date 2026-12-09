@@ -1,10 +1,16 @@
 package acme
 
 import (
+	"context"
+	"crypto/x509"
+	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	xacme "golang.org/x/crypto/acme"
 )
 
 // postGet fetches a resource with POST-as-GET.
@@ -96,5 +102,162 @@ func TestOneValidationPerAuthorization(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if _, m, _ := r.post(urls["dns-01"], r.nonce(), nil, []byte(`{}`)); m["status"] != "pending" {
 		t.Fatalf("dns-01 while http-01 is processing: %v, want pending", m)
+	}
+}
+
+// dnsEnv is an env whose dns-01 lookups go to an in-process DNS server.
+func dnsEnv(t *testing.T) (*env, *dnsServer) {
+	e := newEnv(t)
+	d := newDNSServer(t)
+	e.acme.o.DNSResolver = d.addr
+	return e, d
+}
+
+// dnsAuthorize proves every authorization of an order with dns-01.
+func dnsAuthorize(t *testing.T, c *xacme.Client, d *dnsServer, names ...string) *xacme.Order {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := c.Register(ctx, &xacme.Account{}, xacme.AcceptTOS); err != nil && !errors.Is(err, xacme.ErrAccountAlreadyExists) {
+		t.Fatal(err)
+	}
+	o, err := c.AuthorizeOrder(ctx, xacme.DomainIDs(names...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range o.AuthzURLs {
+		z, err := c.GetAuthorization(ctx, u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ch := range z.Challenges {
+			if ch.Type != "dns-01" {
+				continue
+			}
+			rec, _ := c.DNS01ChallengeRecord(ch.Token)
+			d.setTXT("_acme-challenge."+z.Identifier.Value+".", rec)
+			if _, err := c.Accept(ctx, ch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := c.WaitAuthorization(ctx, u); err != nil {
+			t.Fatalf("dns-01 for %s: %v", z.Identifier.Value, err)
+		}
+	}
+	if o, err = c.WaitOrder(ctx, o.URI); err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func TestDNS01WildcardWithXCryptoACME(t *testing.T) {
+	e, d := dnsEnv(t)
+	c := e.client()
+	o := dnsAuthorize(t, c, d, "*.w.test")
+	ders, _, err := c.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "*.w.test"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(ders[0])
+	inter, _ := x509.ParseCertificate(ders[1])
+	roots, inters := x509.NewCertPool(), x509.NewCertPool()
+	roots.AddCert(e.ca.Roots()[0])
+	inters.AddCert(inter)
+	if !slices.Equal(leaf.DNSNames, []string{"*.w.test"}) {
+		t.Fatalf("DNSNames %v", leaf.DNSNames)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inters, DNSName: "api.w.test"}); err != nil {
+		t.Fatalf("the wildcard must verify for api.w.test: %v", err)
+	}
+}
+
+// Review Focus 3: any matching record validates; a record's strings are
+// concatenated; a CNAME is followed.
+func TestDNS01Records(t *testing.T) {
+	for name, publish := range map[string]func(d *dnsServer, rec string){
+		"stale and right": func(d *dnsServer, rec string) { d.setTXT("_acme-challenge.r.test.", "stale-value", rec) },
+		"split strings":   func(d *dnsServer, rec string) { d.setTXT("_acme-challenge.r.test.", rec[:10]+"\x00"+rec[10:]) },
+		"cname": func(d *dnsServer, rec string) {
+			d.setCNAME("_acme-challenge.r.test.", "r.test.validation.example.")
+			d.setTXT("r.test.validation.example.", rec)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, d := dnsEnv(t)
+			c, _ := registered(t, e)
+			ctx := context.Background()
+			o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("r.test"))
+			z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+			for _, ch := range z.Challenges {
+				if ch.Type == "dns-01" {
+					rec, _ := c.DNS01ChallengeRecord(ch.Token)
+					publish(d, rec)
+					if _, err := c.Accept(ctx, ch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := c.WaitAuthorization(ctx, o.AuthzURLs[0]); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Review Focus 5: failures are bounded and coarse.
+func TestDNS01Failures(t *testing.T) {
+	for name, setup := range map[string]func(d *dnsServer){
+		"wrong value": func(d *dnsServer) { d.setTXT("_acme-challenge.f.test.", "not-it") },
+		"nxdomain":    func(d *dnsServer) {},
+		"stalled":     func(d *dnsServer) { d.setStall(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, d := dnsEnv(t)
+			e.acme.validateTimeout = 500 * time.Millisecond
+			setup(d)
+			c, _ := registered(t, e)
+			ctx := context.Background()
+			o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("f.test"))
+			z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+			for _, ch := range z.Challenges {
+				if ch.Type == "dns-01" {
+					if _, err := c.Accept(ctx, ch); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err := c.WaitAuthorization(wctx, o.AuthzURLs[0])
+			if err == nil {
+				t.Fatal("the validation must fail")
+			}
+			if msg := err.Error(); strings.Contains(msg, "127.0.0.1") || strings.Contains(msg, "lookup") {
+				t.Errorf("the error leaks resolver details: %q", msg)
+			}
+			if got, _ := c.GetOrder(ctx, o.URI); got.Status != xacme.StatusInvalid {
+				t.Errorf("order %q, want invalid", got.Status)
+			}
+		})
+	}
+}
+
+// Review Focus 4: an authorization for w.test does not cover *.w.test.
+func TestWildcardRevocationNeedsWildcardAuthz(t *testing.T) {
+	e, d := dnsEnv(t)
+	owner := e.client()
+	o := dnsAuthorize(t, owner, d, "*.w.test")
+	ders, _, err := owner.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "*.w.test"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := e.client()
+	e.authorize(plain, "w.test")
+	if err := plain.RevokeCert(context.Background(), nil, ders[0], xacme.CRLReasonUnspecified); err == nil || !strings.Contains(err.Error(), "unauthorized") {
+		t.Fatalf("an authorization for w.test revoked *.w.test: %v", err)
+	}
+	wild := e.client()
+	dnsAuthorize(t, wild, d, "*.w.test")
+	if err := wild.RevokeCert(context.Background(), nil, ders[0], xacme.CRLReasonUnspecified); err != nil {
+		t.Fatalf("a wildcard authorization must cover the wildcard certificate: %v", err)
 	}
 }

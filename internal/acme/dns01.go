@@ -1,8 +1,51 @@
 package acme
 
-import "context"
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"net"
+)
 
-// dns01 is not implemented yet.
+// dns01 checks for a TXT record at _acme-challenge.<domain> holding
+// base64url(SHA-256(key authorization)) (RFC 8555 §8.4). Any matching
+// record validates; the strings of one record are joined (the resolver
+// does that); CNAMEs are followed by the resolver.
+//
+// With Options.DNSResolver every query goes to that server. Point it at
+// the zone's authoritative server: a caching resolver may hold a negative
+// answer from before the record was published.
 func (s *Server) dns01(ctx context.Context, domain, keyAuth string) error {
-	return &validationError{"dns-01 validation is not available yet", nil}
+	ctx, cancel := context.WithTimeout(ctx, s.validateTimeout)
+	defer cancel()
+	r := net.DefaultResolver
+	if addr := s.o.DNSResolver; addr != "" {
+		r = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}}
+	}
+	name := "_acme-challenge." + domain
+	records, err := r.LookupTXT(ctx, name+".") // fully qualified: no search domains
+	if err != nil {
+		var de *net.DNSError
+		switch {
+		case errors.As(err, &de) && de.IsNotFound:
+			return &validationError{"no TXT record at " + name, err}
+		case ctx.Err() != nil || (errors.As(err, &de) && de.IsTimeout):
+			return &validationError{"no DNS answer for " + name + " in time", err}
+		default:
+			return &validationError{"the DNS lookup for " + name + " failed", err}
+		}
+	}
+	sum := sha256.Sum256([]byte(keyAuth))
+	want := []byte(base64.RawURLEncoding.EncodeToString(sum[:]))
+	for _, rec := range records {
+		if subtle.ConstantTimeCompare([]byte(rec), want) == 1 {
+			return nil
+		}
+	}
+	return &validationError{"no TXT record at " + name + " matches the key authorization", nil}
 }
