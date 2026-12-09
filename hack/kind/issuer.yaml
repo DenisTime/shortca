@@ -8,6 +8,13 @@ spec:
     caBundle: ROOT_CA_BUNDLE
     privateKeySecretRef:
       name: shortca-account
+    # shortca runs with --require-eab: registering needs a key its operator
+    # issued (the Secret holds the base64url HMAC key).
+    externalAccountBinding:
+      keyID: demo
+      keySecretRef:
+        name: shortca-eab-hmac
+        key: secret
     solvers:
       - http01:
           ingress:

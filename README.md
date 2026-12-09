@@ -14,20 +14,21 @@ with `golang.org/x/crypto/acme`. It is built and tested around one claim: **you 
 middle of renewals, repeatedly, and no client ever holds an expired certificate.**
 
 ```
-22:44:33  chaos for 6 minutes: the shortca process is SIGKILLed every 60s
-22:44:33  killed shortca (#1); certificate revision 1, notAfter 2026-12-08T23:43:32Z
-22:45:35  killed shortca (#2); certificate revision 1, notAfter 2026-12-08T23:43:32Z
-22:46:37  killed shortca (#3); certificate revision 2, notAfter 2026-12-08T23:44:55Z
-22:47:39  killed shortca (#4); certificate revision 3, notAfter 2026-12-08T23:46:16Z
-22:48:41  killed shortca (#5); certificate revision 4, notAfter 2026-12-08T23:47:37Z
-22:49:43  killed shortca (#6); certificate revision 4, notAfter 2026-12-08T23:47:37Z
-22:50:34  summary: CA killed 6 times; revisions 1 -> 5 (4 renewals); expired observations: 0
-22:50:34  the served chain verifies against the original root: yes
-22:50:34  PASS: never expired, kept renewing, same root
+23:58:22  chaos for 6 minutes: the shortca process is SIGKILLed every 60s
+23:58:23  killed shortca (#1); certificate revision 1, notAfter 2026-12-09T00:57:10Z
+23:59:25  killed shortca (#2); certificate revision 1, notAfter 2026-12-09T00:57:10Z
+00:00:27  killed shortca (#3); certificate revision 2, notAfter 2026-12-09T00:58:32Z
+00:01:28  killed shortca (#4); certificate revision 3, notAfter 2026-12-09T00:59:53Z
+00:02:30  killed shortca (#5); certificate revision 4, notAfter 2026-12-09T01:01:14Z
+00:03:32  killed shortca (#6); certificate revision 4, notAfter 2026-12-09T01:01:14Z
+00:04:24  summary: CA killed 6 times; revisions 1 -> 5 (4 renewals); expired observations: 0
+00:04:24  the served chain verifies against the original root: yes
+00:04:24  PASS: never expired, kept renewing, same root
 ```
 
 That is cert-manager in a kind cluster renewing a 1-hour certificate every minute or two, through real
-HTTP-01 validation via Contour, while the shortca process is SIGKILLed every 60 seconds. It runs in CI on
+HTTP-01 validation via Contour and with External Account Binding required, while the shortca process is
+SIGKILLed every 60 seconds. It runs in CI on
 every push to main and every pull request.
 
 ## What the testing found
@@ -92,6 +93,7 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
 |---|---|
 | **Conformance** | A full issuance driven by `golang.org/x/crypto/acme`, an independent ACME client: register, order two names, real HTTP-01 validation, finalize, download, ARI, revoke. The chain verifies to the root. |
 | **Rejections** | Raw hand-signed JWS requests: a replayed nonce, a URL for another endpoint, `jwk` where `kid` is required and the reverse, an unknown account, an alg/key mismatch, finalizing before ready, a CSR naming something extra, wildcard and IP identifiers, validity windows longer than the maximum. The JOSE parser's own tests add an unknown `crit`, trailing data, case-variant member names and oversized RSA keys. |
+| **External Account Binding** | `x/crypto/acme` registers with a valid binding. Refused: no binding when one is required, an unknown key ID, the wrong HMAC key, `alg: none` or a signature algorithm, the URL of another endpoint, and a valid binding carrying someone else's key (mutation-checked). Revocation by an account authorized for only some of the names, or with expired authorizations, is refused too. |
 | **Hostile HTTP-01** | A wrong body, a 404, a 2 MB body, a redirect loop, a redirect to another port, a redirect off the challenge path, a responder that never answers. Each marks the challenge and order invalid. Errors carry neither the redirect target nor the raw network error. |
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
@@ -105,12 +107,13 @@ comparison, the issuance resume or the rotation recovery makes the suite fail.
 | RFC 8555 / RFC 9773 | Status |
 |---|---|
 | directory, `newNonce`, `newAccount` (including `onlyReturnExisting`), account update and deactivation | ✓ |
+| External Account Binding (HS256/384/512), optionally required (`externalAccountRequired`) | ✓ |
 | JWS: ES256, ES384, RS256, EdDSA; `jwk`/`kid` rules; `url` binding; single-use nonces; `badSignatureAlgorithm` with `algorithms` | ✓ |
 | `newOrder` (DNS identifiers, `notBefore`/`notAfter`), orders list, authorizations and their deactivation, `http-01` | ✓ |
 | `finalize` with CSR policy: exactly the order's names; P-256, P-384, Ed25519, or RSA of 2048 to 4096 bits | ✓ |
-| certificate download (PEM chain), `revokeCert` (by the ordering account or with the certificate's key) | ✓ |
+| certificate download (PEM chain), `revokeCert` (by the ordering account, by any account holding valid authorizations for every name, or with the certificate's key) | ✓ |
 | ACME Renewal Information `renewalInfo` (RFC 9773); a revoked certificate is told to renew now | ✓ |
-| `dns-01`, `tls-alpn-01`, wildcards, External Account Binding, key rollover | not yet |
+| `dns-01`, `tls-alpn-01`, wildcards, key rollover | not yet |
 
 ## Try it
 
@@ -118,9 +121,15 @@ comparison, the issuance resume or the rotation recovery makes the suite fail.
 go install github.com/DenisTime/shortca/cmd/shortca@latest
 
 shortca root  --state ./state > root.pem       # the CA is created on first use; trust this root
-shortca serve --state ./state --tls-names ca.internal --lifetime 24h
+echo "team-a $(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')" > eab-keys
+shortca serve --state ./state --tls-names ca.internal --lifetime 24h --require-eab --eab-keys eab-keys
 # ACME directory: https://ca.internal:14000/directory
 ```
+
+shortca serves HTTPS with a certificate from its own CA, renewed in place. To serve one managed elsewhere
+(cert-manager writing a Secret, say), pass `--tls-cert` and `--tls-key`: the files are re-read every 30
+seconds and reloaded when they change. Issued certificates are kept for `--cert-retention` (30 days) after
+they expire, then pruned.
 
 With cert-manager:
 
@@ -133,20 +142,26 @@ spec:
     server: https://shortca.shortca.svc:14000/directory
     caBundle: <base64 of root.pem>
     privateKeySecretRef: {name: shortca-account}
+    externalAccountBinding:       # with --require-eab
+      keyID: team-a
+      keySecretRef: {name: shortca-eab-hmac, key: secret}   # the base64url key
     solvers:
       - http01: {ingress: {ingressClassName: contour}}
 ```
 
 `hack/kind-demo.sh up && hack/kind-demo.sh chaos` builds the whole demo locally: kind, Contour (pinned),
-cert-manager, and shortca on a persistent volume.
+cert-manager, and shortca on a persistent volume, with External Account Binding required.
 
 ## Security model
 
 shortca is an **internal** CA. It validates names that resolve inside your network, so validation
 targets may be private addresses. Anyone who can reach it can do the following, and no more:
 
-- **Register an account.** Registration is open, capped at 10,000 accounts. Put the CA behind a network
-  policy; External Account Binding is on the roadmap.
+- **Register an account, if you let them.** With `--require-eab`, registering needs a key the operator issued
+  (External Account Binding; the demo and CI run this way). The binding must be MACed with that key and must
+  carry the very key being registered, so a binding seen once cannot register anyone else's key. Without
+  `--require-eab`, registration is open: capped at 10,000 accounts and 60 new accounts a minute, so put the
+  CA behind a network policy.
 - **Make the validator GET `http://<name>/.well-known/acme-challenge/<random token>` on port 80**, for names
   they ordered. Redirects are followed at most 10 times, and only to http, port 80, a host name (not an IP
   literal) and the same challenge path with no query, so a redirect cannot aim the request at another
@@ -167,10 +182,8 @@ because shortca rotates its own intermediate. Protect that volume like the CA it
 - **Not included:**
   - certificate transparency;
   - CRL or OCSP (revocations are recorded and reflected in ARI; short lifetimes are the revocation story);
-  - more than one replica (state is a local directory);
-  - pruning of issued certificates (`certs/` is the audit trail).
+  - more than one replica (state is a local directory).
 - **Not automated:** replacing the root itself, which is valid for 10 years.
-- **Roadmap:** `dns-01`, External Account Binding, a database backend for high availability, and
-  ARI-driven renewal in the demo.
+- **Roadmap:** `dns-01`, a database backend for high availability, and ARI-driven renewal in the demo.
 
 MIT licensed.

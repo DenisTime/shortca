@@ -50,6 +50,12 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
   k -n kube-system rollout restart deploy/coredns >/dev/null
   k -n kube-system rollout status deploy/coredns --timeout=120s >/dev/null
 
+  log "External Account Binding: a fresh key for shortca (--require-eab) and for cert-manager's ClusterIssuer"
+  eab=$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')
+  k create namespace shortca --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n shortca create secret generic shortca-eab --from-literal=keys="demo $eab" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k -n cert-manager create secret generic shortca-eab-hmac --from-literal=secret="$eab" --dry-run=client -o yaml | k apply -f - >/dev/null
+
   log "deploying shortca"
   k apply -f - <"$ROOT/hack/kind/shortca.yaml" >/dev/null
   k -n shortca rollout status deploy/shortca --timeout=180s >/dev/null

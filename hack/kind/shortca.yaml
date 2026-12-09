@@ -44,6 +44,8 @@ spec:
             - --tls-names=shortca.shortca.svc,shortca.shortca.svc.cluster.local
             - --base-url=https://shortca.shortca.svc:14000
             - --lifetime=1h
+            - --require-eab
+            - --eab-keys=/eab/keys
           ports:
             - containerPort: 14000
           readinessProbe:
@@ -52,10 +54,16 @@ spec:
           volumeMounts:
             - name: state
               mountPath: /state
+            - name: eab
+              mountPath: /eab
+              readOnly: true
       volumes:
         - name: state
           persistentVolumeClaim:
             claimName: shortca-state
+        - name: eab # External Account Binding keys; hack/kind-demo.sh creates the Secret
+          secret:
+            secretName: shortca-eab
 ---
 apiVersion: v1
 kind: Service
