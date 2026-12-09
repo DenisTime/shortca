@@ -3,6 +3,9 @@ package pgstore
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Nonces are anti-replay nonces shared by every replica (RFC 8555 §6.5): a
@@ -26,13 +29,18 @@ func (n *Nonces) Issue() string {
 	return v
 }
 
-// Consume reports whether v was issued, unexpired and unused, and uses it up.
-func (n *Nonces) Consume(v string) bool {
+// Consume reports whether v was issued, unexpired and unused, and uses it
+// up. An error is the database failing: the caller answers 503, not
+// badNonce, which clients would retry forever.
+func (n *Nonces) Consume(v string) (bool, error) {
 	c, cancel := ctx()
 	defer cancel()
 	var fresh bool
 	err := n.s.pool.QueryRow(c, "DELETE FROM nonces WHERE value = $1 RETURNING created > now() - interval '1 hour'", v).Scan(&fresh)
-	return err == nil && fresh
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && fresh, err
 }
 
 // Purge drops expired nonces.

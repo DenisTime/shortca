@@ -233,6 +233,9 @@ func (s *Server) sweepOnce(now time.Time) {
 	} else if n > 0 {
 		s.o.Logger.Info("pruned expired certificates", "count", n)
 	}
+	if err := s.ca.Reload(); err != nil { // another replica may have rotated
+		s.o.Logger.Error("reloading the CA", "err", err)
+	}
 	if rotated, err := s.ca.Rotate(now); err != nil {
 		s.o.Logger.Error("intermediate rotation", "err", err)
 	} else if rotated {
@@ -379,12 +382,12 @@ func (n *nonces) Purge() {
 }
 
 // Consume reports whether v was issued, unexpired and unused, and uses it up.
-func (n *nonces) Consume(v string) bool {
+func (n *nonces) Consume(v string) (bool, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	t, ok := n.live[v]
 	delete(n.live, v)
-	return ok && time.Since(t) < nonceTTL
+	return ok && time.Since(t) < nonceTTL, nil
 }
 
 // --- authenticated POST (RFC 8555 §6.2, §6.3) ---
@@ -426,7 +429,11 @@ func (s *Server) authenticate(r *http.Request, rule keyRule, next func(*request)
 		return newProblem(http.StatusBadRequest, "malformed", "%v", err)
 	}
 	h := jws.Header
-	if !s.nonces.Consume(h.Nonce) {
+	fresh, err := s.nonces.Consume(h.Nonce)
+	if err != nil {
+		return s.storeFailed(err)
+	}
+	if !fresh {
 		return newProblem(http.StatusBadRequest, "badNonce", "nonce %q is unknown, expired or already used", h.Nonce)
 	}
 	if want := s.url(r.URL.Path); h.URL != want {

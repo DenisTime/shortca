@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/pgtest"
 
 	xacme "golang.org/x/crypto/acme"
 )
@@ -324,5 +325,59 @@ func TestCertRetentionMustBePositive(t *testing.T) {
 	defer cancel()
 	if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--cert-retention", "0"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--cert-retention") {
 		t.Fatalf("exit %d, %q", code, stderr.String())
+	}
+}
+
+func TestMain(m *testing.M) { os.Exit(pgtest.Main(m)) }
+
+func kekFile(t *testing.T) string {
+	t.Helper()
+	k := make([]byte, 32)
+	_, _ = rand.Read(k)
+	p := filepath.Join(t.TempDir(), "kek")
+	if err := os.WriteFile(p, []byte(base64.StdEncoding.EncodeToString(k)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// With --database-url and --kek-file, the CA lives in PostgreSQL: two
+// processes see one root, and serve answers over TLS trusted by it.
+func TestServeWithDatabase(t *testing.T) {
+	url, kek := pgtest.URL(t), kekFile(t)
+	db := []string{"--database-url", url, "--kek-file", kek}
+	var r1, r2 bytes.Buffer
+	if code := run(context.Background(), append([]string{"root"}, db...), &r1, io.Discard); code != 0 || !strings.Contains(r1.String(), "BEGIN CERTIFICATE") {
+		t.Fatalf("root: exit %d", code)
+	}
+	if code := run(context.Background(), append([]string{"root"}, db...), &r2, io.Discard); code != 0 || r1.String() != r2.String() {
+		t.Fatal("a second process must see the same root")
+	}
+	var stderr bytes.Buffer
+	if code := run(context.Background(), []string{"root", "--database-url", url}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--kek-file") {
+		t.Fatalf("--database-url alone: exit %d %q", code, stderr.String())
+	}
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(r1.Bytes())
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 10 * time.Second}
+	port := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int)
+	go func() {
+		done <- run(ctx, append([]string{"serve", "--listen", "127.0.0.1:" + port, "--tls-names", "localhost", "--replica-id", "r1"}, db...), io.Discard, io.Discard)
+	}()
+	var err error
+	for range 100 {
+		var resp *http.Response
+		if resp, err = hc.Get("https://localhost:" + port + "/directory"); err == nil {
+			_ = resp.Body.Close()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	if code := <-done; err != nil || code != 0 {
+		t.Fatalf("serve on the database: %v, exit %d", err, code)
 	}
 }

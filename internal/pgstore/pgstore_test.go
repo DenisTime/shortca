@@ -45,13 +45,16 @@ func TestNoncesAcrossReplicas(t *testing.T) {
 	url := pgtest.URL(t)
 	a, b := open(t, url).Nonces(), open(t, url).Nonces()
 	n := a.Issue()
-	if !b.Consume(n) {
+	if ok, err := b.Consume(n); !ok || err != nil {
 		t.Fatal("a nonce from replica A must work on replica B")
 	}
-	if a.Consume(n) || b.Consume(n) {
+	if okA, _ := a.Consume(n); okA {
 		t.Fatal("a nonce is single-use across replicas")
 	}
-	if b.Consume("never-issued") {
+	if okB, _ := b.Consume(n); okB {
+		t.Fatal("a nonce is single-use across replicas")
+	}
+	if ok, err := b.Consume("never-issued"); ok || err != nil {
 		t.Fatal("an unknown nonce must be refused")
 	}
 	old := a.Issue()
@@ -69,7 +72,7 @@ func TestNoncesAcrossReplicas(t *testing.T) {
 	}
 	stale := a.Issue()
 	_, _ = st.pool.Exec(c, "UPDATE nonces SET created = now() - interval '2 hours' WHERE value = $1", stale)
-	if b.Consume(stale) {
+	if ok, _ := b.Consume(stale); ok {
 		t.Fatal("an expired nonce must be refused")
 	}
 }

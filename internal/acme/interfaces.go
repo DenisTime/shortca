@@ -53,7 +53,9 @@ type Store interface {
 // lives in memory; pgstore shares them between replicas.
 type Nonces interface {
 	Issue() string
-	Consume(v string) bool
+	// Consume reports whether v was issued, unexpired and unused, and uses
+	// it up; an error is the storage failing (a 503, not badNonce).
+	Consume(v string) (bool, error)
 	Purge()
 }
 

@@ -28,6 +28,7 @@ import (
 
 	"github.com/DenisTime/shortca/internal/acme"
 	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/pgstore"
 	"github.com/DenisTime/shortca/internal/store"
 )
 
@@ -44,6 +45,10 @@ Serve flags:
                            it is issued by shortca's own CA and renewed in place
   --tls-cert FILE          serve this certificate instead (with --tls-key), reloaded when it changes
   --tls-key FILE
+  --database-url URL       keep the CA and its state in PostgreSQL, so several replicas can serve
+  --kek-file FILE          with --database-url: the key-encryption key sealing the CA's private keys
+                           in the database (32 random bytes, base64: openssl rand -base64 32)
+  --replica-id NAME        with --database-url: this replica's stable name (default: the host name)
   --base-url URL           how clients reach the server (default https://<first tls name>:<port>)
   --lifetime 24h           certificate lifetime
   --max-lifetime 168h      the longest notAfter a client may ask for
@@ -76,16 +81,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usage) }
 	state := fs.String("state", "shortca-state", "")
+	dbURL := fs.String("database-url", "", "")
+	kekFile := fs.String("kek-file", "", "")
 	switch args[0] {
 	case "root":
 		if err := fs.Parse(args[1:]); err != nil {
 			return 1
 		}
-		c, err := ca.Load(filepath.Join(*state, "ca"), time.Now())
+		b, err := openBackend(*state, *dbURL, *kekFile)
 		if err != nil {
 			return fail(err)
 		}
-		_ = pem.Encode(stdout, &pem.Block{Type: "CERTIFICATE", Bytes: c.Roots()[0].Raw})
+		defer b.close()
+		_ = pem.Encode(stdout, &pem.Block{Type: "CERTIFICATE", Bytes: b.ca.Roots()[0].Raw})
 		return 0
 	case "serve":
 	case "-h", "--help", "help":
@@ -109,6 +117,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	retention := fs.Duration("cert-retention", 30*24*time.Hour, "")
 	tlsCert := fs.String("tls-cert", "", "")
 	tlsKey := fs.String("tls-key", "", "")
+	replicaID := fs.String("replica-id", "", "")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 1
 	}
@@ -141,13 +150,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
-	c, err := ca.Load(filepath.Join(*state, "ca"), time.Now())
+	b, err := openBackend(*state, *dbURL, *kekFile)
 	if err != nil {
 		return fail(err)
 	}
-	st, err := store.Open(filepath.Join(*state, "store"))
-	if err != nil {
-		return fail(err)
+	defer b.close()
+	c := b.ca
+	if *replicaID == "" && *dbURL != "" {
+		// Stable across restarts of one replica (a pod keeps its name when
+		// its container restarts), distinct between replicas.
+		*replicaID, _ = os.Hostname()
 	}
 	var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	if *tlsCert != "" {
@@ -159,7 +171,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if _, err := getCert(nil); err != nil { // fail at start, not at the first handshake
 		return fail(err)
 	}
-	srv := acme.New(c, st, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
+	srv := acme.New(c, b.store, acme.Options{BaseURL: *baseURL, Lifetime: *lifetime, MaxLifetime: *maxLifetime,
+		Nonces: b.nonces, ReplicaID: *replicaID,
 		HTTP01Address: *http01, DNSResolver: *dnsResolver, Logger: logger, EABKeys: eabKeys, RequireEAB: *requireEAB,
 		AccountsPerMinute: *accountsPerMinute, CertRetention: *retention})
 	defer srv.Close()
@@ -174,7 +187,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServeTLS("", "") }()
-	logger.Info("serving", "directory", *baseURL+"/directory", "lifetime", lifetime.String())
+	logger.Info("serving", "directory", *baseURL+"/directory", "lifetime", lifetime.String(), "replica", *replicaID, "database", *dbURL != "")
 	select {
 	case err := <-errc:
 		return fail(err)
@@ -343,4 +356,65 @@ func (f *fileCert) log(format string, args ...any) {
 	if f.logf != nil {
 		f.logf(format, args...)
 	}
+}
+
+// backend is where the CA's keys and state live: a directory (one replica)
+// or PostgreSQL (several replicas, keys sealed under the key-encryption key).
+type backend struct {
+	ca     *ca.CA
+	store  acme.Store
+	nonces acme.Nonces // nil: each process keeps its own
+	close  func()
+}
+
+func openBackend(state, dbURL, kekFile string) (*backend, error) {
+	if (dbURL == "") != (kekFile == "") {
+		return nil, errors.New("--database-url and --kek-file go together")
+	}
+	if dbURL == "" {
+		c, err := ca.Load(filepath.Join(state, "ca"), time.Now())
+		if err != nil {
+			return nil, err
+		}
+		st, err := store.Open(filepath.Join(state, "store"))
+		if err != nil {
+			return nil, err
+		}
+		return &backend{ca: c, store: st, close: func() {}}, nil
+	}
+	kek, err := readKEK(kekFile)
+	if err != nil {
+		return nil, fmt.Errorf("--kek-file: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st, err := pgstore.Open(ctx, dbURL)
+	if err != nil {
+		return nil, fmt.Errorf("--database-url: %w", err)
+	}
+	files, err := st.CAFiles(kek)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	c, err := ca.LoadFiles(files, time.Now())
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	return &backend{ca: c, store: st, nonces: st.Nonces(), close: st.Close}, nil
+}
+
+// readKEK reads a key-encryption key: 32 random bytes, base64 encoded
+// (`openssl rand -base64 32`).
+func readKEK(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(k) != 32 {
+		return nil, errors.New("want 32 random bytes, base64 encoded (openssl rand -base64 32)")
+	}
+	return k, nil
 }
