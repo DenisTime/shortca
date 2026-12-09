@@ -237,6 +237,9 @@ func contention(t *testing.T, open Opener) {
 				if o.Status != store.StatusReady {
 					return errors.New("lost")
 				}
+				// Hold the transition open, so that without a lock the
+				// racers would all have read "ready" by now.
+				time.Sleep(10 * time.Millisecond)
 				o.Status = store.StatusProcessing
 				return nil
 			})

@@ -1,13 +1,14 @@
 -- shortca schema, version 1. Applied by pgstore.Open under an advisory lock.
--- Each object is stored whole as JSONB (the same JSON the file store
--- writes), with the columns that queries filter on alongside it.
+-- Each object is stored whole as the same JSON the file store writes,
+-- byte for byte (bytea, not jsonb, which would re-serialise it), with the
+-- columns that queries filter on alongside it.
 
 CREATE TABLE IF NOT EXISTS schema_version (version int NOT NULL);
 
 CREATE TABLE IF NOT EXISTS accounts (
     id         text PRIMARY KEY,
     thumbprint text NOT NULL UNIQUE,
-    data       jsonb NOT NULL
+    data       bytea NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS orders (
@@ -17,7 +18,7 @@ CREATE TABLE IF NOT EXISTS orders (
     expires     timestamptz NOT NULL,
     lease_owner text NOT NULL DEFAULT '',
     lease_until timestamptz NOT NULL DEFAULT 'epoch',
-    data        jsonb NOT NULL
+    data        bytea NOT NULL
 );
 CREATE INDEX IF NOT EXISTS orders_account ON orders (account_id);
 CREATE INDEX IF NOT EXISTS orders_processing ON orders (status) WHERE status = 'processing';
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS authzs (
     processing  boolean NOT NULL, -- a challenge is being validated
     lease_owner text NOT NULL DEFAULT '',
     lease_until timestamptz NOT NULL DEFAULT 'epoch',
-    data        jsonb NOT NULL
+    data        bytea NOT NULL
 );
 CREATE INDEX IF NOT EXISTS authzs_account ON authzs (account_id);
 CREATE INDEX IF NOT EXISTS authzs_processing ON authzs (processing) WHERE processing;
