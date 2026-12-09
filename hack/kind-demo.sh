@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # shortca behind cert-manager in a kind cluster, with chaos:
-#   hack/kind-demo.sh up       cluster + Contour + cert-manager + shortca + a Certificate
-#   hack/kind-demo.sh chaos    SIGKILL the shortca process every minute for CHAOS_MINUTES (default 6)
-#                              while asserting the certificate never expires and keeps renewing
+#   hack/kind-demo.sh up       kind + Contour + cert-manager + BIND + shortca, and two Certificates:
+#                              app.demo.test (http-01) and *.demo.test (dns-01, written into BIND)
+#   hack/kind-demo.sh chaos    SIGKILL shortca for CHAOS_MINUTES (default 8) while asserting that
+#                              both certificates keep renewing and never expire
 #   hack/kind-demo.sh down
+# MODE=single (default): one replica with its state on a volume, killed every 60 s.
+# MODE=ha: three replicas on PostgreSQL, a random one killed every 20 s.
 # kubectl runs inside the kind node (docker exec), so the demo works even where
 # the host cannot reach published Docker ports.
 set -euo pipefail
@@ -85,7 +88,7 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
     log "HA: PostgreSQL, a key-encryption key, and three shortca replicas"
     local pw url
     pw=$(head -c 24 /dev/urandom | base64 -w0 | tr '+/' '-_')
-    url="postgres://shortca:$pw@postgres.shortca.svc:5432/shortca?sslmode=disable"
+    url="postgres://shortca@postgres.shortca.svc:5432/shortca?sslmode=disable" # the password is PGPASSWORD
     k -n shortca create secret generic shortca-db --from-literal=password="$pw" --from-literal=url="$url" --dry-run=client -o yaml | k apply -f - >/dev/null
     k -n shortca create secret generic shortca-kek --from-literal=kek="$(head -c 32 /dev/urandom | base64 -w0)" --dry-run=client -o yaml | k apply -f - >/dev/null
     k apply -f - <"$ROOT/hack/kind/postgres.yaml" >/dev/null

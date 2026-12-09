@@ -30,8 +30,13 @@ spec:
             periodSeconds: 2
           volumeMounts:
             - {name: data, mountPath: /var/lib/postgresql/data}
-      volumes:
-        - {name: data, emptyDir: {}}
+  # A persistent volume: the CA lives in this database, so a Postgres pod
+  # restart must not lose it.
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 256Mi}}
 ---
 apiVersion: v1
 kind: Service

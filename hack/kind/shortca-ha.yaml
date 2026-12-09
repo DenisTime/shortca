@@ -2,7 +2,8 @@
 # the CA's keys, sealed under the key-encryption key, and every account,
 # order and certificate live in the database, so any replica serves any
 # request and finishes the work of one that died. hack/kind-demo.sh creates
-# the Secrets shortca-db (the database URL), shortca-kek and shortca-eab.
+# the Secrets shortca-db (the database URL and password), shortca-kek and
+# shortca-eab.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -26,8 +27,10 @@ spec:
           image: shortca:dev
           imagePullPolicy: Never
           env:
-            - name: DATABASE_URL
+            - name: DATABASE_URL # without the password
               valueFrom: {secretKeyRef: {name: shortca-db, key: url}}
+            - name: PGPASSWORD # read by the PostgreSQL driver; never on a command line
+              valueFrom: {secretKeyRef: {name: shortca-db, key: password}}
           args:
             - serve
             - --database-url=$(DATABASE_URL)

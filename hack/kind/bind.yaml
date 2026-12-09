@@ -25,7 +25,9 @@ data:
     zone "demo.test" {
       type primary;
       file "/var/lib/bind/demo.test.zone";
-      allow-update { key "acme-key"; };
+      // The key may write TXT records under demo.test, and nothing else
+      // (not the zone's NS or SOA).
+      update-policy { grant acme-key subdomain demo.test. TXT; };
     };
   demo.test.zone: |
     $TTL 30

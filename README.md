@@ -92,19 +92,20 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
 ## Several replicas, one database
 
 ```
-01:49:00  chaos for 8 minutes: a random one of the 3 shortca replicas is SIGKILLed every 20s
-01:49:01  killed shortca-6c8b57b969-fs8pw (#1); revisions: app 1, wild 1
-01:49:23  killed shortca-6c8b57b969-hvgpx (#2); revisions: app 2, wild 1
-01:49:45  killed shortca-6c8b57b969-x5f4s (#3); revisions: app 2, wild 1
-          … 17 more kills, one every ~22 s …
-01:56:20  killed shortca-6c8b57b969-5s8tb (#21); revisions: app 7, wild 4
-01:56:42  killed shortca-6c8b57b969-9hnq7 (#22); revisions: app 7, wild 4
-01:57:04  summary app: CA killed 22 times; revisions 1 -> 7 (6 renewals); expired observations: 0
-01:57:05  summary wild: CA killed 22 times; revisions 1 -> 5 (4 renewals); expired observations: 0
-01:57:05  PASS: both certificates never expired, kept renewing, chains verify against the same root
+09:27:48  chaos for 8 minutes: a random one of the 3 shortca replicas is SIGKILLed every 20s
+09:27:48  killed shortca-557d4bd65-ggmkg (#1); revisions: app 1, wild 1
+09:28:10  killed shortca-557d4bd65-5jn24 (#2); revisions: app 1, wild 1
+09:28:32  killed shortca-557d4bd65-57whm (#3); revisions: app 2, wild 1
+          … 18 more kills, one every ~22 s …
+09:35:25  killed shortca-557d4bd65-t92r2 (#22); revisions: app 7, wild 4
+09:35:46  killed shortca-557d4bd65-rp4mg (#23); revisions: app 7, wild 5
+09:35:52  summary app: CA killed 23 times; revisions 1 -> 7 (6 renewals); expired observations: 0
+09:35:52  summary wild: CA killed 23 times; revisions 1 -> 5 (4 renewals); expired observations: 0
+09:35:52  PASS: both certificates never expired, kept renewing, chains verify against the same root
 ```
 
-That is the same demo with `MODE=ha`: three shortca replicas on PostgreSQL behind a Service, a random one
+That is the same demo with `MODE=ha`: three shortca replicas on PostgreSQL (on a persistent volume, its
+password given through `PGPASSWORD` from a Secret, never on a command line) behind a Service, a random one
 SIGKILLed every 20 seconds. With `--database-url` and `--kek-file`, shortca runs as any number of active
 replicas:
 
@@ -132,13 +133,13 @@ replicas:
 |---|---|
 | **Conformance** | A full issuance driven by `golang.org/x/crypto/acme`, an independent ACME client: register, order two names, real HTTP-01 validation, finalize, download, ARI, revoke. The chain verifies to the root. |
 | **Rejections** | Raw hand-signed JWS requests: a replayed nonce, a URL for another endpoint, `jwk` where `kid` is required and the reverse, an unknown account, an alg/key mismatch, finalizing before ready, a CSR naming something extra, IP identifiers and misplaced wildcards (`*.test`, `a.*.b.test`), validity windows longer than the maximum. The JOSE parser's own tests add an unknown `crit`, trailing data, case-variant member names and oversized RSA keys. |
-| **External Account Binding** | `x/crypto/acme` registers with a valid binding. Refused: no binding when one is required, an unknown key ID, the wrong HMAC key, `alg: none` or a signature algorithm, the URL of another endpoint, and a valid binding carrying someone else's key (mutation-checked). Revocation by an account authorized for only some of the names, or with expired authorizations, is refused too. |
+| **External Account Binding** | `x/crypto/acme` registers with a valid binding. Refused: no binding when one is required, an unknown key ID, the wrong HMAC key, `alg: none` or a signature algorithm, the URL of another endpoint, a valid binding carrying someone else's key (mutation-checked), and bindings with case-variant or duplicate members, a `crit` header or an `ALG` header (bindings go through the same strict JWS parser as every request). Revocation by an account authorized for only some of the names, or with expired authorizations, is refused too. |
 | **Hostile HTTP-01** | A wrong body, a 404, a 2 MB body, a redirect loop, a redirect to another port, a redirect off the challenge path, a responder that never answers. Each marks the challenge and order invalid. Errors carry neither the redirect target nor the raw network error. |
-| **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME chain answered in one response all validate. A wrong value, NXDOMAIN and a resolver that never answers fail within the timeout, with errors that name no resolver. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
+| **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME chain answered in one response all validate. A wrong value, NXDOMAIN, SERVFAIL and a resolver that never answers fail within the timeout, with errors that name no resolver; a truncated UDP answer is retried over TCP. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
 | **Store contract** | One suite runs against the file store and PostgreSQL: accounts, orders, authorizations, persistence across a restart, sweeping, pruning bounds, leases. Twenty racing transitions have exactly one winner (mutation: without the row lock, four). |
-| **Leases** | A validation whose lease is taken over while it runs does not write its result. On PostgreSQL, a replica finishes a dead replica's validation once its lease expires, and never touches it before. A replica paused inside an issuance is overtaken by another: its late write is refused, the order keeps the other replica's certificate, and its client still gets the order (200), not a 4xx that cert-manager would count as a failure. An authorization deactivated mid-validation is not validated again. Each mutation-checked. |
+| **Leases** | A validation whose lease is taken over while it runs does not write its result. On PostgreSQL, a replica finishes a dead replica's validation once its lease expires, and never touches it before. A replica paused inside an issuance is overtaken by another: its late write is refused and its own certificate deleted, the order keeps the other replica's certificate, and its client still gets the order (200), not a 4xx that cert-manager would count as a failure. A claim takes at most 100 items, so a restarted replica does not grab more than it can work on. An authorization deactivated mid-validation is not validated again. Each mutation-checked. |
 | **CA in the database** | No row holds a private key in the clear, and a wrong key-encryption key is refused. Three replicas bootstrapping at once create one root (mutation: without the advisory lock, different roots). A rotation by one replica is adopted by another. |
 | **Database outage** | A 503 within the operation timeout, no database detail in the problem, and recovery without a restart. |
 | **HA chaos (in-process)** | 3 replica processes on one database behind a load balancer, a random one SIGKILLed every second for 36 s, 4 clients with 12-second certificates, 200 ms of HTTP-01 latency: `35 SIGKILLs; renewals per client: 4,4,4,4; expired certificates held: 0; requests served per replica: 69, 65, 74`, and nothing left unfinished. Every other victim comes back under a new replica ID, as a new pod would, so other replicas must take its unfinished work over (mutation: if no replica takes another's expired lease, work stays unfinished). |
