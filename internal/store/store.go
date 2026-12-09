@@ -544,12 +544,19 @@ func (s *Store) PutCert(serial, accountID string, pemChain []byte, notAfter time
 		return err
 	}
 	// The index entry comes second: a crash between the two leaves a
-	// certificate that is never pruned, never an entry without a file.
+	// certificate that is never pruned, never an entry without a file. A
+	// failed index write removes the certificate again (the issuance then
+	// fails and the client retries), so no error leaves an orphan.
 	hour := filepath.Join(s.dir, "certs", "by-expiry", notAfter.UTC().Format(expiryHour))
-	if err := os.MkdirAll(hour, 0o700); err != nil {
-		return err
+	err = os.MkdirAll(hour, 0o700)
+	if err == nil {
+		err = writeAtomic(filepath.Join(hour, serial), nil)
 	}
-	return writeAtomic(filepath.Join(hour, serial), nil)
+	if err != nil {
+		_ = os.Remove(filepath.Join(s.dir, "certs", serial+".json"))
+		return fmt.Errorf("indexing certificate %s: %w", serial, err)
+	}
+	return nil
 }
 
 // CertRecord is an issued certificate as stored.

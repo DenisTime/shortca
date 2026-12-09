@@ -50,6 +50,10 @@ func Load(dir string, now time.Time) (*CA, error) {
 
 // LoadFiles is Load on any Files. Creating the CA happens under the files'
 // lock, so replicas starting together on an empty database create one root.
+//
+// Lock order, everywhere: the files' lock first, then the CA's mutex, and
+// the mutex only for swapping in what was read: a slow database delays a
+// rotation, never an issuance.
 func LoadFiles(f Files, now time.Time) (*CA, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -69,8 +73,12 @@ func LoadFiles(f Files, now time.Time) (*CA, error) {
 		if err := promote(f); err != nil {
 			return nil, fmt.Errorf("finishing an intermediate rotation: %w", err)
 		}
+		st, err := readState(f)
+		if err != nil {
+			return nil, err
+		}
 		c := &CA{files: f}
-		return c, c.load()
+		return c, c.adopt(st)
 	}()
 	if err != nil {
 		return nil, err
@@ -81,38 +89,55 @@ func LoadFiles(f Files, now time.Time) (*CA, error) {
 	return c, nil
 }
 
-// load reads the root and intermediates from the files into c.
-func (c *CA) load() error {
-	root, err := readCert(c.files, "root.pem")
-	if err != nil {
-		return err
+// state is the CA's material as read from its files.
+type state struct {
+	root, inter, prev *x509.Certificate
+	key               crypto.Signer
+}
+
+// readState reads the root and intermediates. Only an absent
+// intermediate-prev.pem means "no previous intermediate"; any other read
+// error is an error, so a transient failure never drops it.
+func readState(f Files) (state, error) {
+	var st state
+	var err error
+	if st.root, err = readCert(f, "root.pem"); err != nil {
+		return st, err
 	}
-	inter, err := readCert(c.files, "intermediate.pem")
-	if err != nil {
-		return err
+	if st.inter, err = readCert(f, "intermediate.pem"); err != nil {
+		return st, err
 	}
-	key, err := readKey(c.files, "intermediate.key")
-	if err != nil {
-		return err
+	if st.key, err = readKey(f, "intermediate.key"); err != nil {
+		return st, err
 	}
-	if err := inter.CheckSignatureFrom(root); err != nil {
-		return fmt.Errorf("intermediate is not signed by the root: %w", err)
+	if err := st.inter.CheckSignatureFrom(st.root); err != nil {
+		return st, fmt.Errorf("intermediate is not signed by the root: %w", err)
 	}
-	if !samePublicKey(inter.PublicKey, key.Public()) {
-		return errors.New("intermediate.key does not match intermediate.pem")
+	if !samePublicKey(st.inter.PublicKey, st.key.Public()) {
+		return st, errors.New("intermediate.key does not match intermediate.pem")
 	}
-	if c.root != nil && !c.root.Equal(root) {
+	switch p, err := readCert(f, "intermediate-prev.pem"); {
+	case err == nil:
+		st.prev = p
+	case !errors.Is(err, fs.ErrNotExist):
+		return st, fmt.Errorf("intermediate-prev.pem: %w", err)
+	}
+	return st, nil
+}
+
+// adopt swaps in what readState read.
+func (c *CA) adopt(st state) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.root != nil && !c.root.Equal(st.root) {
 		return errors.New("the root changed underneath a running CA")
 	}
-	var prev *x509.Certificate
-	if p, err := readCert(c.files, "intermediate-prev.pem"); err == nil {
-		prev = p
-	}
-	c.root, c.inter, c.interKey, c.prev = root, inter, key, prev
+	c.root, c.inter, c.interKey, c.prev = st.root, st.inter, st.key, st.prev
 	return nil
 }
 
-// Reload picks up an intermediate another replica rotated in.
+// Reload picks up an intermediate another replica rotated in, finishing a
+// promotion a crash interrupted.
 func (c *CA) Reload() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -121,9 +146,14 @@ func (c *CA) Reload() error {
 		return err
 	}
 	defer unlock()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.load()
+	if err := promote(c.files); err != nil {
+		return err
+	}
+	st, err := readState(c.files)
+	if err != nil {
+		return err
+	}
+	return c.adopt(st)
 }
 
 func samePublicKey(a, b any) bool {
@@ -145,9 +175,10 @@ func due(inter *x509.Certificate, now time.Time) bool {
 // replicas finding a rotation due, one rotates and the others adopt it. It
 // reports whether this call rotated.
 func (c *CA) Rotate(now time.Time) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !due(c.inter, now) {
+	c.mu.RLock()
+	isDue := due(c.inter, now)
+	c.mu.RUnlock()
+	if !isDue {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -157,24 +188,28 @@ func (c *CA) Rotate(now time.Time) (bool, error) {
 		return false, err
 	}
 	defer unlock()
-	if err := c.load(); err != nil {
+	if err := promote(c.files); err != nil {
 		return false, err
 	}
-	if !due(c.inter, now) {
-		return false, nil // another replica rotated meanwhile
+	st, err := readState(c.files)
+	if err != nil {
+		return false, err
+	}
+	if !due(st.inter, now) {
+		return false, c.adopt(st) // another replica rotated meanwhile
 	}
 	rootKey, err := readKey(c.files, "root.key")
 	if err != nil {
 		return false, fmt.Errorf("rotating the intermediate needs the root key: %w", err)
 	}
 	notAfter := now.AddDate(3, 0, 0)
-	if notAfter.After(c.root.NotAfter) {
-		notAfter = c.root.NotAfter
+	if notAfter.After(st.root.NotAfter) {
+		notAfter = st.root.NotAfter
 	}
-	if !notAfter.After(c.inter.NotAfter) {
-		return false, fmt.Errorf("the root expires %v: a new intermediate would not outlive the current one", c.root.NotAfter)
+	if !notAfter.After(st.inter.NotAfter) {
+		return false, fmt.Errorf("the root expires %v: a new intermediate would not outlive the current one", st.root.NotAfter)
 	}
-	key, der, err := newIntermediate(c.root, rootKey, now.Add(-time.Hour), notAfter)
+	key, der, err := newIntermediate(st.root, rootKey, now.Add(-time.Hour), notAfter)
 	if err != nil {
 		return false, err
 	}
@@ -189,7 +224,10 @@ func (c *CA) Rotate(now time.Time) (bool, error) {
 	if err := promote(c.files); err != nil {
 		return false, err
 	}
-	return true, c.load()
+	if st, err = readState(c.files); err != nil {
+		return false, err
+	}
+	return true, c.adopt(st)
 }
 
 // promote installs a staged intermediate (intermediate-next.pem: cert and

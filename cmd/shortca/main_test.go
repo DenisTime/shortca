@@ -59,7 +59,7 @@ func TestServeOverHTTPS(t *testing.T) {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(root.Bytes())
-	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 10 * time.Second}
+	hc := localhostClient(pool)
 
 	ans := &answers{m: map[string]string{}}
 	responder := httptest.NewServer(ans)
@@ -360,7 +360,7 @@ func TestServeWithDatabase(t *testing.T) {
 
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(r1.Bytes())
-	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}, Timeout: 10 * time.Second}
+	hc := localhostClient(pool)
 	port := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan int)
@@ -390,4 +390,20 @@ func TestDNSResolverFlag(t *testing.T) {
 	if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--dns-resolver", "127.0.0.1"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--dns-resolver") {
 		t.Fatalf("exit %d, %q", code, stderr.String())
 	}
+}
+
+// localhostClient trusts pool and dials 127.0.0.1 for "localhost": the
+// servers under test listen on 127.0.0.1, and "localhost" may resolve to
+// ::1 first, where another service on this machine could answer.
+func localhostClient(pool *x509.CertPool) *http.Client {
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, port, err := net.SplitHostPort(addr); err == nil && host == "localhost" {
+				addr = net.JoinHostPort("127.0.0.1", port)
+			}
+			return d.DialContext(ctx, network, addr)
+		},
+	}}
 }

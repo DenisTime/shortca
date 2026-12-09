@@ -2,6 +2,7 @@ package ca
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -231,5 +233,125 @@ func TestRotationCrashIsFinishedOnLoad(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "intermediate-next.pem")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("the staged file must be gone")
+	}
+}
+
+// gatedFiles is a Dir whose Lock can be held shut and whose reads can be
+// made to fail.
+type gatedFiles struct {
+	Dir
+	mu      sync.Mutex
+	gate    chan struct{}
+	readErr map[string]error
+}
+
+func (g *gatedFiles) Lock(ctx context.Context) (func(), error) {
+	g.mu.Lock()
+	gate := g.gate
+	g.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return func() {}, nil
+}
+
+func (g *gatedFiles) Read(name string) ([]byte, error) {
+	g.mu.Lock()
+	err := g.readErr[name]
+	g.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return g.Dir.Read(name)
+}
+
+func testCSR(t *testing.T) *x509.CertificateRequest {
+	t.Helper()
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{"a.test"}}, k)
+	csr, err := CheckCSR(der, []string{"a.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return csr
+}
+
+// Final review minor: a rotation waiting for the cross-replica lock (a slow
+// database) must not hold the CA's mutex: issuance goes on meanwhile.
+func TestIssueNotBlockedByRotationWaitingForLock(t *testing.T) {
+	g := &gatedFiles{Dir: Dir(t.TempDir())}
+	now := time.Now()
+	c, err := LoadFiles(g, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	g.gate = make(chan struct{})
+	g.mu.Unlock()
+	go func() { _, _ = c.Rotate(c.Intermediate().NotAfter.Add(-300 * 24 * time.Hour)) }() // due: waits for the lock
+	time.Sleep(100 * time.Millisecond)
+	done := make(chan error, 1)
+	go func() { _, err := c.Issue(testCSR(t), []string{"a.test"}, now, now.Add(time.Hour)); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Issue waited behind a rotation that is waiting for the lock")
+	}
+	close(g.gate)
+}
+
+// Final review minor: a transient read error during Reload is an error, and
+// the CA keeps what it had (the previous intermediate included).
+func TestReloadKeepsPreviousOnReadError(t *testing.T) {
+	g := &gatedFiles{Dir: Dir(t.TempDir()), readErr: map[string]error{}}
+	c, err := LoadFiles(g, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated, err := c.Rotate(c.Intermediate().NotAfter.Add(-300 * 24 * time.Hour)); err != nil || !rotated {
+		t.Fatal(rotated, err)
+	}
+	g.mu.Lock()
+	g.readErr["intermediate-prev.pem"] = errors.New("connection reset")
+	g.mu.Unlock()
+	if err := c.Reload(); err == nil {
+		t.Error("a read error during Reload must be reported")
+	}
+	if len(c.Issuers()) != 2 {
+		t.Fatalf("the previous intermediate must survive a failed reload: %d issuers", len(c.Issuers()))
+	}
+}
+
+// Final review minor: a promotion a crash interrupted is finished by a
+// running replica's Reload, not only by the next Load.
+func TestReloadFinishesInterruptedPromotion(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	c, err := Load(dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := c.Intermediate()
+	rootKey, _ := readKey(Dir(dir), "root.key")
+	key, der, err := newIntermediate(c.Roots()[0], rootKey, now, now.AddDate(3, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	_ = Dir(dir).Write("intermediate-next.pem", append(pemCert(der), keyPEM...), true)
+	_ = Dir(dir).Write("intermediate.key", keyPEM, true) // another replica crashed here
+	if err := c.Reload(); err != nil {
+		t.Fatalf("Reload after another replica's interrupted promotion: %v", err)
+	}
+	if c.Intermediate().Equal(old) || len(c.Issuers()) != 2 {
+		t.Fatal("the staged intermediate must be in use, the old one kept")
 	}
 }

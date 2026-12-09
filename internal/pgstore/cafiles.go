@@ -97,7 +97,15 @@ func (f *caFiles) Lock(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	return func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(hashtext('shortca-ca'))")
+		// Bounded: a database that stopped answering must not hang the
+		// caller. If the unlock fails, the connection is closed instead,
+		// which ends the session and with it the lock.
+		ctx, cancel := context.WithTimeout(context.Background(), opTimeout)
+		defer cancel()
+		if _, err := conn.Exec(ctx, "SELECT pg_advisory_unlock(hashtext('shortca-ca'))"); err != nil {
+			_ = conn.Hijack().Close(ctx)
+			return
+		}
 		conn.Release()
 	}, nil
 }

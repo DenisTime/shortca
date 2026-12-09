@@ -56,6 +56,11 @@ func TestMain(m *testing.M) {
 		runTestCA()
 		return
 	}
+	// Tests start and stop many servers, so a port number comes back while
+	// a pooled keep-alive connection to its old server still exists:
+	// reusing it fails with EOF. No keep-alives in tests (x/crypto's
+	// clients use the default transport too).
+	http.DefaultTransport.(*http.Transport).DisableKeepAlives = true
 	os.Exit(pgtest.Main(m))
 }
 

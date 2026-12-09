@@ -317,3 +317,23 @@ func must[T any](v T, err error) T {
 	}
 	return v
 }
+
+// Final review minor: if the expiry index cannot be written, the
+// certificate file is not left behind (it could never be pruned).
+func TestPutCertIndexFailureLeavesNoOrphan(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	if err := s.PutCert("01", "a", []byte("x"), now); err != nil {
+		t.Fatal(err)
+	}
+	idx := filepath.Join(dir, "certs", "by-expiry")
+	_ = os.Chmod(idx, 0o500)
+	err := s.PutCert("02", "a", []byte("y"), now.Add(48*time.Hour)) // a new hour directory is needed
+	_ = os.Chmod(idx, 0o700)
+	if err == nil {
+		t.Skip("the directory is writable anyway (running as root?)")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "certs", "02.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a certificate whose index entry failed must not stay on disk")
+	}
+}
