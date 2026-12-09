@@ -27,7 +27,7 @@ func TestAccountsAndOrdersPersist(t *testing.T) {
 		t.Fatal("the same key must map to the same account")
 	}
 	o, _ := s.NewOrder(Order{AccountID: a.ID, Identifiers: []string{"a.test"}, Status: StatusPending, Expires: now.Add(time.Hour)})
-	if _, ok := s.Order(o.ID); !ok {
+	if _, ok := has(s.Order(o.ID)); !ok {
 		t.Fatal("order not stored")
 	}
 
@@ -35,16 +35,16 @@ func TestAccountsAndOrdersPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, ok := s2.AccountByThumbprint("tp-1")
+	got, ok := has(s2.AccountByThumbprint("tp-1"))
 	if !ok || got.ID != a.ID || got.Contact[0] != "mailto:a@example.test" || string(got.JWK) != `{"kty":"EC"}` {
 		t.Fatalf("account after reopen: %+v %v", got, ok)
 	}
-	if _, ok := s2.AccountByID(a.ID); !ok {
+	if _, ok := has(s2.AccountByID(a.ID)); !ok {
 		t.Fatal("AccountByID after reopen")
 	}
 	// Orders survive a restart: cert-manager treats a vanished order as a
 	// failure and backs off for an hour.
-	got2, ok := s2.Order(o.ID)
+	got2, ok := has(s2.Order(o.ID))
 	if !ok || got2.AccountID != a.ID || got2.Identifiers[0] != "a.test" {
 		t.Fatalf("order after reopen: %+v %v", got2, ok)
 	}
@@ -57,19 +57,21 @@ func TestAuthorizationsPersist(t *testing.T) {
 		Challenges: []Challenge{{Type: "http-01", Token: "tok", Status: StatusPending}}})
 	_ = s.UpdateAuthz(z.ID, func(a *Authz) error { a.Challenges[0].Status = StatusProcessing; return nil })
 	s2, _ := Open(dir)
-	got, ok := s2.Authz(z.ID)
+	got, ok := has(s2.Authz(z.ID))
 	if !ok || got.Challenges[0].Status != StatusProcessing {
 		t.Fatalf("authz after reopen: %+v %v", got, ok)
 	}
-	if byChal, ok := s2.AuthzForChallenge(z.Challenges[0].ID); !ok || byChal.ID != z.ID {
+	if byChal, ok := has(s2.AuthzForChallenge(z.Challenges[0].ID)); !ok || byChal.ID != z.ID {
 		t.Fatal("challenge index must be rebuilt on reopen")
 	}
-	if p := s2.Processing(); len(p) != 1 || p[0].ID != z.ID {
+	if p := must(s2.Processing()); len(p) != 1 || p[0].ID != z.ID {
 		t.Fatalf("Processing() = %+v, want the authz with a processing challenge", p)
 	}
-	s2.Sweep(now.Add(2 * time.Hour))
+	if err := s2.Sweep(now.Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	s3, _ := Open(dir)
-	if _, ok := s3.Authz(z.ID); ok {
+	if _, ok := has(s3.Authz(z.ID)); ok {
 		t.Fatal("a sweep must be persisted too")
 	}
 }
@@ -81,12 +83,12 @@ func TestCertificatesPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	s2, _ := Open(dir)
-	rec, ok := s2.Cert("0abc")
+	rec, ok := has(s2.Cert("0abc"))
 	pem, acct := rec.PEM, rec.Account
 	if !ok || acct != "acct-1" || string(pem) != "PEM CHAIN" {
 		t.Fatalf("cert after reopen: %q %q %v", pem, acct, ok)
 	}
-	if _, ok := s2.Cert("../../etc/passwd"); ok {
+	if _, ok := has(s2.Cert("../../etc/passwd")); ok {
 		t.Fatal("serials must be validated before touching the filesystem")
 	}
 }
@@ -97,19 +99,21 @@ func TestUpdateAndSweep(t *testing.T) {
 	if err := s.UpdateOrder(o.ID, func(o *Order) error { o.Status = StatusReady; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := s.Order(o.ID); got.Status != StatusReady {
+	if got, _ := has(s.Order(o.ID)); got.Status != StatusReady {
 		t.Fatalf("status %q", got.Status)
 	}
 	z, _ := s.NewAuthz(Authz{Identifier: "a.test", Status: StatusPending, Expires: now.Add(time.Minute),
 		Challenges: []Challenge{{Type: "http-01", Token: "tok", Status: StatusPending}}})
-	if got, ok := s.Authz(z.ID); !ok || got.Challenges[0].ID == "" {
+	if got, ok := has(s.Authz(z.ID)); !ok || got.Challenges[0].ID == "" {
 		t.Fatalf("challenge IDs must be assigned: %+v", got)
 	}
-	s.Sweep(now.Add(2 * time.Minute))
-	if _, ok := s.Order(o.ID); ok {
+	if err := s.Sweep(now.Add(2 * time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := has(s.Order(o.ID)); ok {
 		t.Fatal("expired order must be swept")
 	}
-	if _, ok := s.Authz(z.ID); ok {
+	if _, ok := has(s.Authz(z.ID)); ok {
 		t.Fatal("expired authz must be swept")
 	}
 }
@@ -170,10 +174,12 @@ func TestPendingStateIsOneFilePerObject(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "pending.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("no whole-state snapshot file may be written")
 	}
-	if got := s.OrdersOf("a"); got != 50 {
+	if got := must(s.OrdersOf("a")); got != 50 {
 		t.Fatalf("OrdersOf = %d, want 50", got)
 	}
-	s.Sweep(now.Add(2 * time.Hour))
+	if err := s.Sweep(now.Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	if n := countFiles(t, filepath.Join(dir, "orders")); n != 0 {
 		t.Fatalf("a sweep must delete the files, %d left", n)
 	}
@@ -203,7 +209,7 @@ func TestCountsAndAccountFiles(t *testing.T) {
 	s, _ := Open(dir)
 	o, _ := s.NewOrder(Order{AccountID: "a", Status: StatusPending, Expires: now.Add(time.Hour)})
 	_ = s.UpdateOrder(o.ID, func(o *Order) error { o.Status = StatusInvalid; return nil })
-	if got := s.OrdersOf("a"); got != 1 {
+	if got := must(s.OrdersOf("a")); got != 1 {
 		t.Fatalf("OrdersOf counts invalid orders too: got %d", got)
 	}
 	_, _ = s.NewAuthz(Authz{AccountID: "a", Expires: now.Add(time.Hour)})
@@ -212,14 +218,14 @@ func TestCountsAndAccountFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if c := s.Counts(); c.Orders != 1 || c.Authzs != 1 || c.Accounts != 3 {
+	if c := must(s.Counts()); c.Orders != 1 || c.Authzs != 1 || c.Accounts != 3 {
 		t.Fatalf("counts = %+v", c)
 	}
 	if n := countFiles(t, filepath.Join(dir, "accounts")); n != 3 {
 		t.Fatalf("%d account files, want one per account", n)
 	}
 	s2, _ := Open(dir)
-	if s2.Counts().Accounts != 3 {
+	if must(s2.Counts()).Accounts != 3 {
 		t.Fatal("accounts must reload from their files")
 	}
 }
@@ -236,7 +242,7 @@ func TestFailedSaveDoesNotChangeMemoryAndTempCleanup(t *testing.T) {
 	if err == nil {
 		t.Skip("the directory is writable anyway (running as root?)")
 	}
-	if got, _ := s.Order(o.ID); got.Status != StatusPending {
+	if got, _ := has(s.Order(o.ID)); got.Status != StatusPending {
 		t.Fatalf("after a failed save the order is %q in memory, want pending", got.Status)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "orders", ".tmp-123"), []byte("x"), 0o600)
@@ -274,7 +280,7 @@ func TestPruneCerts(t *testing.T) {
 		t.Fatalf("pruned %d (%v), want 2", n, err)
 	}
 	for serial, want := range map[string]bool{"01": false, "02": false, "03": true, "04": true, "0a": true} {
-		if _, ok := s.Cert(serial); ok != want {
+		if _, ok := has(s.Cert(serial)); ok != want {
 			t.Errorf("cert %s present = %v, want %v", serial, ok, want)
 		}
 	}
@@ -295,8 +301,19 @@ func TestValidAuthzNamesWildcard(t *testing.T) {
 		z, _ := s.NewAuthz(Authz{AccountID: "a", Identifier: "w.test", Wildcard: w, Status: StatusValid, Expires: now.Add(time.Hour)})
 		_ = z
 	}
-	got := s.ValidAuthzNames("a", now)
+	got := must(s.ValidAuthzNames("a", now))
 	if !got["*.w.test"] || !got["w.test"] || len(got) != 2 {
 		t.Fatalf("names = %v", got)
 	}
+}
+
+// has adapts a (value, error) getter to (value, found).
+func has[T any](v T, err error) (T, bool) { return v, err == nil }
+
+// must adapts a (value, error) getter that cannot fail here.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }

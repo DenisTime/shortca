@@ -233,17 +233,24 @@ func TestDNS01Failures(t *testing.T) {
 					}
 				}
 			}
-			start := time.Now()
+			// Measured in the store, not through the client (x/crypto polls
+			// once a second): the 500 ms validation timeout, not the
+			// resolver's own retries (5 s each), must bound the lookup.
+			start, id := time.Now(), o.AuthzURLs[0][strings.LastIndex(o.AuthzURLs[0], "/")+1:]
+			for {
+				if got, err := e.acme.st.Authz(id); err == nil && got.Status != store.StatusPending {
+					break
+				}
+				if time.Since(start) > 4*time.Second {
+					t.Fatalf("still pending after %v: the validation timeout does not bound the lookup", time.Since(start))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			_, err := c.WaitAuthorization(wctx, o.AuthzURLs[0])
 			if err == nil {
 				t.Fatal("the validation must fail")
-			}
-			// x/crypto polls once a second; the 500 ms validation timeout,
-			// not the resolver's own retries (5 s each), must bound it.
-			if d := time.Since(start); d > 3*time.Second {
-				t.Errorf("the failure took %v: the validation timeout does not bound the lookup", d)
 			}
 			if msg := err.Error(); strings.Contains(msg, "127.0.0.1") || strings.Contains(msg, "lookup") {
 				t.Errorf("the error leaks resolver details: %q", msg)

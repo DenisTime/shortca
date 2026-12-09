@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math"
 	"math/big"
 	"net"
@@ -49,19 +50,25 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 		return newProblem(http.StatusBadRequest, "badPublicKey", "%v", err)
 	}
 	if p.OnlyReturnExisting {
-		a, ok := s.st.AccountByThumbprint(tp)
-		if !ok {
+		a, err := s.st.AccountByThumbprint(tp)
+		if errors.Is(err, store.ErrNotFound) {
 			return newProblem(http.StatusBadRequest, "accountDoesNotExist", "no account for this key")
+		}
+		if err != nil {
+			return s.storeFailed(err)
 		}
 		w.Header().Set("Location", s.url(pathAccount+a.ID))
 		writeJSON(w, http.StatusOK, s.accountJSON(a))
 		return nil
 	}
 	eabKID := ""
-	if a, ok := s.st.AccountByThumbprint(tp); ok { // an existing key finds its account; no binding needed
+	switch a, err := s.st.AccountByThumbprint(tp); {
+	case err == nil: // an existing key finds its account; no binding needed
 		w.Header().Set("Location", s.url(pathAccount+a.ID))
 		writeJSON(w, http.StatusOK, s.accountJSON(a))
 		return nil
+	case !errors.Is(err, store.ErrNotFound):
+		return s.storeFailed(err)
 	}
 	switch {
 	case len(p.ExternalAccountBinding) > 0:
@@ -73,7 +80,11 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 	case s.o.RequireEAB:
 		return newProblem(http.StatusUnauthorized, "externalAccountRequired", "this CA requires an external account binding to register")
 	}
-	if s.st.Counts().Accounts >= s.o.MaxAccounts {
+	counts, err := s.st.Counts()
+	if err != nil {
+		return s.storeFailed(err)
+	}
+	if counts.Accounts >= s.o.MaxAccounts {
 		return rateLimited(w, "the CA has reached its limit of %d accounts", s.o.MaxAccounts)
 	}
 	if ok, wait := s.newAccounts.take(s.o.Now(), s.o.AccountsPerMinute); !ok {
@@ -82,7 +93,7 @@ func (s *Server) newAccount(w http.ResponseWriter, r *http.Request, req *request
 	}
 	a, existed, err := s.st.CreateAccount(tp, req.jws.Header.JWK, p.Contact, eabKID, s.o.Now())
 	if err != nil {
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		return s.storeFailed(err)
 	}
 	w.Header().Set("Location", s.url(pathAccount+a.ID))
 	status := http.StatusCreated
@@ -100,6 +111,14 @@ func checkContacts(contacts []string) *problem {
 		}
 	}
 	return nil
+}
+
+// storeFailed is the answer when the CA's storage fails (a database
+// outage, a full disk): 503, which ACME clients retry. The cause goes to
+// the log only; it can name hosts and paths.
+func (s *Server) storeFailed(err error) *problem {
+	s.o.Logger.Error("storage", "err", err)
+	return newProblem(http.StatusServiceUnavailable, "serverInternal", "the CA's storage is unavailable; try again shortly")
 }
 
 func rateLimited(w http.ResponseWriter, format string, args ...any) *problem {
@@ -133,10 +152,13 @@ func (s *Server) account(w http.ResponseWriter, r *http.Request, req *request) *
 				a.Status = p.Status
 			}
 		}); err != nil {
-			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+			return s.storeFailed(err)
 		}
 	}
-	a, _ := s.st.AccountByID(req.account.ID)
+	a, err := s.st.AccountByID(req.account.ID)
+	if err != nil {
+		return s.storeFailed(err)
+	}
 	writeJSON(w, http.StatusOK, s.accountJSON(a))
 	return nil
 }
@@ -148,8 +170,12 @@ func (s *Server) accountOrders(w http.ResponseWriter, r *http.Request, req *requ
 	if r.PathValue("id") != req.account.ID {
 		return newProblem(http.StatusUnauthorized, "unauthorized", "this is not your account")
 	}
+	ids, err := s.st.OrdersByAccount(req.account.ID)
+	if err != nil {
+		return s.storeFailed(err)
+	}
 	urls := []string{}
-	for _, id := range s.st.OrdersByAccount(req.account.ID) {
+	for _, id := range ids {
 		urls = append(urls, s.url(pathOrder+id))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"orders": urls})
@@ -210,10 +236,18 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	if pr := s.checkValidity(now, p.NotBefore, p.NotAfter); pr != nil {
 		return pr
 	}
-	if s.st.OrdersOf(req.account.ID) >= s.o.MaxOrdersPerAccount {
+	mine, err := s.st.OrdersOf(req.account.ID)
+	if err != nil {
+		return s.storeFailed(err)
+	}
+	if mine >= s.o.MaxOrdersPerAccount {
 		return rateLimited(w, "this account has %d orders, the limit; they expire %v after creation", s.o.MaxOrdersPerAccount, pendingTTL)
 	}
-	if c := s.st.Counts(); c.Orders >= s.o.MaxTotalOrders || c.Authzs+len(names) > s.o.MaxTotalAuthzs {
+	c, err := s.st.Counts()
+	if err != nil {
+		return s.storeFailed(err)
+	}
+	if c.Orders >= s.o.MaxTotalOrders || c.Authzs+len(names) > s.o.MaxTotalAuthzs {
 		return rateLimited(w, "the CA has too many orders in flight; try again later")
 	}
 	expires := now.Add(pendingTTL)
@@ -272,29 +306,35 @@ func (s *Server) checkValidity(now, nb, na time.Time) *problem {
 	return nil
 }
 
-// liveAuthz returns an authorization unless it is missing or expired.
-// Expiry is enforced on every use, not only when the sweeper runs.
-func (s *Server) liveAuthz(id string) (store.Authz, bool) {
-	z, ok := s.st.Authz(id)
-	if !ok || s.o.Now().After(z.Expires) {
-		return store.Authz{}, false
+// liveAuthz returns an authorization, or store.ErrNotFound when it is
+// missing or expired: expiry is enforced on every use, not only when the
+// sweeper runs.
+func (s *Server) liveAuthz(id string) (store.Authz, error) {
+	z, err := s.st.Authz(id)
+	if err != nil {
+		return store.Authz{}, err
 	}
-	return z, true
+	if s.o.Now().After(z.Expires) {
+		return store.Authz{}, store.ErrNotFound
+	}
+	return z, nil
 }
 
 // refreshOrder moves a pending order to ready or invalid from its
 // authorizations' states. Statuses only move forward, so reading the
 // authorizations first and then updating is safe.
-func (s *Server) refreshOrder(id string) (store.Order, bool) {
-	o, ok := s.st.Order(id)
-	if !ok || o.Status != store.StatusPending {
-		return o, ok
+func (s *Server) refreshOrder(id string) (store.Order, error) {
+	o, err := s.st.Order(id)
+	if err != nil || o.Status != store.StatusPending {
+		return o, err
 	}
 	all, invalid := true, ""
 	for _, zid := range o.AuthzIDs {
-		z, ok := s.liveAuthz(zid)
+		z, err := s.liveAuthz(zid)
 		switch {
-		case !ok:
+		case err != nil && !errors.Is(err, store.ErrNotFound):
+			return o, err
+		case err != nil:
 			all, invalid = false, "an authorization expired"
 		case z.Status == store.StatusInvalid:
 			all, invalid = false, "authorization for "+z.Identifier+" failed"
@@ -305,9 +345,9 @@ func (s *Server) refreshOrder(id string) (store.Order, bool) {
 		}
 	}
 	if invalid == "" && !all {
-		return o, true
+		return o, nil
 	}
-	_ = s.st.UpdateOrder(id, func(o *store.Order) error {
+	err = s.st.UpdateOrder(id, func(o *store.Order) error {
 		if o.Status != store.StatusPending {
 			return nil
 		}
@@ -318,6 +358,9 @@ func (s *Server) refreshOrder(id string) (store.Order, bool) {
 		}
 		return nil
 	})
+	if err != nil {
+		return o, err
+	}
 	return s.st.Order(id)
 }
 
@@ -350,8 +393,11 @@ func (s *Server) orderJSON(o store.Order) map[string]any {
 }
 
 func (s *Server) ownOrder(id string, req *request) (store.Order, *problem) {
-	o, ok := s.refreshOrder(id)
-	if !ok || o.AccountID != req.account.ID || s.o.Now().After(o.Expires) {
+	o, err := s.refreshOrder(id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return o, s.storeFailed(err)
+	}
+	if err != nil || o.AccountID != req.account.ID || s.o.Now().After(o.Expires) {
 		return o, newProblem(http.StatusNotFound, "malformed", "no such order")
 	}
 	return o, nil
@@ -383,8 +429,11 @@ func (s *Server) challengeJSON(c store.Challenge) map[string]any {
 }
 
 func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *problem {
-	z, ok := s.liveAuthz(r.PathValue("id"))
-	if !ok || z.AccountID != req.account.ID {
+	z, err := s.liveAuthz(r.PathValue("id"))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return s.storeFailed(err)
+	}
+	if err != nil || z.AccountID != req.account.ID {
 		return newProblem(http.StatusNotFound, "malformed", "no such authorization")
 	}
 	if len(req.jws.Payload) > 0 { // RFC 8555 §7.5.2: deactivation
@@ -407,9 +456,11 @@ func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *pr
 			if pp, ok := err.(*problem); ok {
 				return pp
 			}
-			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+			return s.storeFailed(err)
 		}
-		z, _ = s.st.Authz(z.ID)
+		if z, err = s.st.Authz(z.ID); err != nil {
+			return s.storeFailed(err)
+		}
 	}
 	chals := []map[string]any{}
 	for _, c := range z.Challenges {
@@ -428,8 +479,11 @@ func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *pr
 
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request) *problem {
 	id := r.PathValue("id")
-	z, ok := s.st.AuthzForChallenge(id)
-	if !ok || z.AccountID != req.account.ID || s.o.Now().After(z.Expires) {
+	z, err := s.st.AuthzForChallenge(id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return s.storeFailed(err)
+	}
+	if err != nil || z.AccountID != req.account.ID || s.o.Now().After(z.Expires) {
 		return newProblem(http.StatusNotFound, "malformed", "no such challenge")
 	}
 	start := false
@@ -438,7 +492,7 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 		if err := json.Unmarshal(req.jws.Payload, &obj); err != nil || obj == nil {
 			return newProblem(http.StatusBadRequest, "malformed", "a challenge response must be a JSON object, such as {}")
 		}
-		_ = s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
+		if err := s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
 			// One validation per authorization at a time: the first result
 			// decides it, and a second challenge stays pending meanwhile.
 			for _, c := range a.Challenges {
@@ -453,9 +507,13 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			return s.storeFailed(err)
+		}
 	}
-	z, _ = s.st.AuthzForChallenge(id)
+	if z, err = s.st.AuthzForChallenge(id); err != nil {
+		return s.storeFailed(err)
+	}
 	var c store.Challenge
 	for _, ch := range z.Challenges {
 		if ch.ID == id {
@@ -569,7 +627,10 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 	if pr := s.issue(o.ID); pr != nil {
 		return pr
 	}
-	o, _ = s.st.Order(o.ID)
+	o, err = s.st.Order(o.ID)
+	if err != nil {
+		return s.storeFailed(err)
+	}
 	w.Header().Set("Location", s.url(pathOrder+o.ID))
 	writeJSON(w, http.StatusOK, s.orderJSON(o))
 	return nil
@@ -580,8 +641,11 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 // certificate is stored but before the order is valid issues a second
 // certificate for the same key and names, which is harmless.
 func (s *Server) issue(orderID string) *problem {
-	o, ok := s.st.Order(orderID)
-	if !ok || o.Status != store.StatusProcessing {
+	o, err := s.st.Order(orderID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return s.storeFailed(err)
+	}
+	if err != nil || o.Status != store.StatusProcessing {
 		return newProblem(http.StatusNotFound, "malformed", "no order to issue")
 	}
 	back := func() {
@@ -642,8 +706,11 @@ func (s *Server) cert(w http.ResponseWriter, r *http.Request, req *request) *pro
 	if pr := postAsGet(req); pr != nil {
 		return pr
 	}
-	rec, ok := s.st.Cert(r.PathValue("serial"))
-	if !ok || rec.Account != req.account.ID {
+	rec, err := s.st.Cert(r.PathValue("serial"))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return s.storeFailed(err)
+	}
+	if err != nil || rec.Account != req.account.ID {
 		return newProblem(http.StatusNotFound, "malformed", "no such certificate")
 	}
 	w.Header().Set("Content-Type", "application/pem-certificate-chain")
@@ -671,12 +738,21 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 		return newProblem(http.StatusBadRequest, "badRevocationReason", "reason %d", *p.Reason)
 	}
 	serial := leaf.SerialNumber.Text(16)
-	rec, ok := s.st.Cert(serial)
-	if !ok {
+	rec, err := s.st.Cert(serial)
+	if errors.Is(err, store.ErrNotFound) {
 		return newProblem(http.StatusNotFound, "malformed", "unknown certificate")
 	}
+	if err != nil {
+		return s.storeFailed(err)
+	}
+	authorized := false
+	if req.account != nil && req.account.ID != rec.Account {
+		if authorized, err = s.authorizedFor(req.account.ID, leaf); err != nil {
+			return s.storeFailed(err)
+		}
+	}
 	switch {
-	case req.account != nil && req.account.ID != rec.Account && !s.authorizedFor(req.account.ID, leaf):
+	case req.account != nil && req.account.ID != rec.Account && !authorized:
 		return newProblem(http.StatusForbidden, "unauthorized", "the account neither ordered this certificate nor holds valid authorizations for all its names")
 	case req.account == nil:
 		spki, err := x509.MarshalPKIXPublicKey(req.key)
@@ -697,14 +773,17 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 
 // authorizedFor reports whether an account holds valid, unexpired
 // authorizations for every name in c (RFC 8555 §7.6).
-func (s *Server) authorizedFor(accountID string, c *x509.Certificate) bool {
-	held := s.st.ValidAuthzNames(accountID, s.o.Now())
+func (s *Server) authorizedFor(accountID string, c *x509.Certificate) (bool, error) {
+	held, err := s.st.ValidAuthzNames(accountID, s.o.Now())
+	if err != nil {
+		return false, err
+	}
 	for _, n := range c.DNSNames {
 		if !held[n] {
-			return false
+			return false, nil
 		}
 	}
-	return len(c.DNSNames) > 0
+	return len(c.DNSNames) > 0, nil
 }
 
 // issuedHere reports whether the current or the previous intermediate
@@ -736,9 +815,13 @@ func (s *Server) renewalInfo(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "not issued by this CA"))
 		return
 	}
-	rec, found := s.st.Cert(new(big.Int).SetBytes(serialRaw).Text(16))
+	rec, err := s.st.Cert(new(big.Int).SetBytes(serialRaw).Text(16))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeProblem(w, s.storeFailed(err))
+		return
+	}
 	block, _ := pem.Decode(rec.PEM)
-	if !found || block == nil {
+	if err != nil || block == nil {
 		writeProblem(w, newProblem(http.StatusNotFound, "malformed", "unknown certificate"))
 		return
 	}

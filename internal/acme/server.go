@@ -42,7 +42,11 @@ type Options struct {
 	MaxTotalAuthzs      int // default 50,000
 	MaxAccounts         int // default 10,000
 	MaxValidations      int // HTTP-01 checks in flight at once (default 64)
-	AccountsPerMinute   int // new accounts, all clients together (default 60)
+
+	// Nonces shares anti-replay nonces between replicas (pgstore); nil
+	// keeps them in this process's memory.
+	Nonces            Nonces
+	AccountsPerMinute int // new accounts, all clients together (default 60)
 
 	// CertRetention is how long an issued certificate is kept after it
 	// expires (default 30 days).
@@ -57,10 +61,10 @@ type Options struct {
 // Server handles ACME requests.
 type Server struct {
 	ca          *ca.CA
-	st          *store.Store
+	st          Store
 	o           Options
 	mux         *http.ServeMux
-	nonces      *nonces
+	nonces      Nonces
 	ctx         context.Context
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
@@ -71,7 +75,7 @@ type Server struct {
 }
 
 // New wires a server to a CA and a store.
-func New(c *ca.CA, st *store.Store, o Options) *Server {
+func New(c *ca.CA, st Store, o Options) *Server {
 	if o.Lifetime == 0 {
 		o.Lifetime = 24 * time.Hour
 	}
@@ -98,10 +102,16 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 	}
 	o.BaseURL = strings.TrimSuffix(o.BaseURL, "/")
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{ca: c, st: st, o: o, mux: http.NewServeMux(), nonces: newNonces(), ctx: ctx, cancel: cancel,
+	nonceSet := o.Nonces
+	if nonceSet == nil {
+		nonceSet = newNonces()
+	}
+	s := &Server{ca: c, st: st, o: o, mux: http.NewServeMux(), nonces: nonceSet, ctx: ctx, cancel: cancel,
 		sem: make(chan struct{}, o.MaxValidations), validateTimeout: http01Timeout}
 	s.routes()
-	st.Sweep(o.Now()) // state that expired while the CA was down
+	if err := st.Sweep(o.Now()); err != nil { // state that expired while the CA was down
+		o.Logger.Error("sweep", "err", err)
+	}
 	s.wg.Add(1)
 	go s.sweep()
 	s.resume()
@@ -114,9 +124,13 @@ func New(c *ca.CA, st *store.Store, o Options) *Server {
 // had happened; a client given a 404 instead (cert-manager, for one) would
 // count a failed issuance and back off for an hour.
 func (s *Server) resume() {
-	for _, z := range s.st.Processing() {
-		acct, ok := s.st.AccountByID(z.AccountID)
-		if !ok {
+	authzs, err := s.st.Processing()
+	if err != nil {
+		s.o.Logger.Error("resume: listing validations", "err", err)
+	}
+	for _, z := range authzs {
+		acct, err := s.st.AccountByID(z.AccountID)
+		if err != nil {
 			continue
 		}
 		key, err := jose.ParseJWK(acct.JWK)
@@ -139,7 +153,11 @@ func (s *Server) resume() {
 			}(z.ID, c.ID, c.Type, z.Identifier, c.Token)
 		}
 	}
-	for _, o := range s.st.ProcessingOrders() {
+	orders, err := s.st.ProcessingOrders()
+	if err != nil {
+		s.o.Logger.Error("resume: listing issuances", "err", err)
+	}
+	for _, o := range orders {
 		s.o.Logger.Info("resuming issuance", "names", o.Identifiers)
 		s.wg.Add(1)
 		go func(id string) {
@@ -175,8 +193,10 @@ func (s *Server) sweep() {
 // authorizations, expired nonces, certificates past their retention, and
 // the intermediate's rotation when it is due.
 func (s *Server) sweepOnce(now time.Time) {
-	s.st.Sweep(now)
-	s.nonces.purge()
+	if err := s.st.Sweep(now); err != nil {
+		s.o.Logger.Error("sweep", "err", err)
+	}
+	s.nonces.Purge()
 	if n, err := s.st.PruneCerts(now.Add(-s.o.CertRetention)); err != nil {
 		s.o.Logger.Error("pruning certificates", "err", err)
 	} else if n > 0 {
@@ -211,7 +231,7 @@ func (s *Server) url(path string) string { return s.o.BaseURL + path }
 // one for every GET would let anyone fill the nonce set for free.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost || r.URL.Path == pathNewNonce {
-		w.Header().Set("Replay-Nonce", s.nonces.issue())
+		w.Header().Set("Replay-Nonce", s.nonces.Issue())
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Add("Link", fmt.Sprintf("<%s>;rel=\"index\"", s.url(pathDirectory)))
@@ -291,7 +311,7 @@ const (
 
 func newNonces() *nonces { return &nonces{live: map[string]time.Time{}, max: nonceMax} }
 
-func (n *nonces) issue() string {
+func (n *nonces) Issue() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		panic(err)
@@ -315,8 +335,8 @@ func (n *nonces) issue() string {
 	return v
 }
 
-// purge drops expired nonces; the server calls it every minute.
-func (n *nonces) purge() {
+// Purge drops expired nonces; the server calls it every minute.
+func (n *nonces) Purge() {
 	cut := time.Now().Add(-nonceTTL)
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -327,8 +347,8 @@ func (n *nonces) purge() {
 	}
 }
 
-// consume reports whether v was issued, unexpired and unused, and uses it up.
-func (n *nonces) consume(v string) bool {
+// Consume reports whether v was issued, unexpired and unused, and uses it up.
+func (n *nonces) Consume(v string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	t, ok := n.live[v]
@@ -375,7 +395,7 @@ func (s *Server) authenticate(r *http.Request, rule keyRule, next func(*request)
 		return newProblem(http.StatusBadRequest, "malformed", "%v", err)
 	}
 	h := jws.Header
-	if !s.nonces.consume(h.Nonce) {
+	if !s.nonces.Consume(h.Nonce) {
 		return newProblem(http.StatusBadRequest, "badNonce", "nonce %q is unknown, expired or already used", h.Nonce)
 	}
 	if want := s.url(r.URL.Path); h.URL != want {
@@ -400,8 +420,11 @@ func (s *Server) authenticate(r *http.Request, rule keyRule, next func(*request)
 			return newProblem(http.StatusBadRequest, "malformed", "newAccount requires jwk, not kid")
 		}
 		id, ok := strings.CutPrefix(h.KID, s.url(pathAccount))
-		acct, found := s.st.AccountByID(id)
-		if !ok || !found {
+		acct, err := s.st.AccountByID(id)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return s.storeFailed(err)
+		}
+		if !ok || err != nil {
 			return newProblem(http.StatusBadRequest, "accountDoesNotExist", "no account %q", h.KID)
 		}
 		if acct.Status != store.StatusValid {

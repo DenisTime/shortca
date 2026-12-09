@@ -265,13 +265,13 @@ func TestNoncesAndAlgorithmProblem(t *testing.T) {
 	}
 	n := &nonces{live: map[string]time.Time{}, max: 100}
 	for range 1000 {
-		n.issue()
+		n.Issue()
 	}
 	if len(n.live) > 100 {
 		t.Errorf("%d live nonces, max 100", len(n.live))
 	}
 	n.live["old"] = time.Now().Add(-2 * nonceTTL)
-	n.purge()
+	n.Purge()
 	if _, ok := n.live["old"]; ok {
 		t.Error("purge must drop expired nonces")
 	}

@@ -21,6 +21,10 @@ import (
 	"time"
 )
 
+// ErrNotFound is returned (possibly wrapped) for an object that does not
+// exist. Any other error is the store failing.
+var ErrNotFound = errors.New("not found")
+
 // Statuses (RFC 8555 §7.1.6).
 const (
 	StatusPending     = "pending"
@@ -241,7 +245,7 @@ func (s *Store) UpdateAccount(id string, f func(*Account)) error {
 	defer s.mu.Unlock()
 	a, ok := s.accounts[id]
 	if !ok {
-		return errors.New("no such account")
+		return fmt.Errorf("account %s: %w", id, ErrNotFound)
 	}
 	c := *a
 	c.Contact = append([]string(nil), a.Contact...)
@@ -254,25 +258,25 @@ func (s *Store) UpdateAccount(id string, f func(*Account)) error {
 }
 
 // AccountByID looks an account up by its ID.
-func (s *Store) AccountByID(id string) (Account, bool) {
+func (s *Store) AccountByID(id string) (Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, ok := s.accounts[id]
 	if !ok {
-		return Account{}, false
+		return Account{}, ErrNotFound
 	}
-	return *a, true
+	return *a, nil
 }
 
 // AccountByThumbprint looks an account up by its key thumbprint.
-func (s *Store) AccountByThumbprint(tp string) (Account, bool) {
+func (s *Store) AccountByThumbprint(tp string) (Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	id, ok := s.byThumb[tp]
 	if !ok {
-		return Account{}, false
+		return Account{}, ErrNotFound
 	}
-	return *s.accounts[id], true
+	return *s.accounts[id], nil
 }
 
 // NewOrder stores an order and assigns its ID.
@@ -289,7 +293,7 @@ func (s *Store) NewOrder(o Order) (Order, error) {
 
 // OrdersOf counts an account's orders, whatever their status: an invalid
 // or valid order uses memory and disk until it expires just the same.
-func (s *Store) OrdersOf(accountID string) int {
+func (s *Store) OrdersOf(accountID string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
@@ -298,22 +302,22 @@ func (s *Store) OrdersOf(accountID string) int {
 			n++
 		}
 	}
-	return n
+	return n, nil
 }
 
 // Counts is the size of the state, for global limits.
 type Counts struct{ Accounts, Orders, Authzs int }
 
 // Counts reports how many accounts, orders and authorizations exist.
-func (s *Store) Counts() Counts {
+func (s *Store) Counts() (Counts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Counts{Accounts: len(s.accounts), Orders: len(s.orders), Authzs: len(s.authzs)}
+	return Counts{Accounts: len(s.accounts), Orders: len(s.orders), Authzs: len(s.authzs)}, nil
 }
 
 // ProcessingOrders returns the orders caught between "processing" and
 // "valid": after a restart their issuance must be finished.
-func (s *Store) ProcessingOrders() []Order {
+func (s *Store) ProcessingOrders() ([]Order, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Order
@@ -322,7 +326,7 @@ func (s *Store) ProcessingOrders() []Order {
 			out = append(out, copyOrder(o))
 		}
 	}
-	return out
+	return out, nil
 }
 
 func copyOrder(o *Order) Order {
@@ -334,18 +338,18 @@ func copyOrder(o *Order) Order {
 }
 
 // Order returns a copy of an order.
-func (s *Store) Order(id string) (Order, bool) {
+func (s *Store) Order(id string) (Order, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	o, ok := s.orders[id]
 	if !ok {
-		return Order{}, false
+		return Order{}, ErrNotFound
 	}
-	return copyOrder(o), true
+	return copyOrder(o), nil
 }
 
 // OrdersByAccount lists the (in-memory) order IDs of an account.
-func (s *Store) OrdersByAccount(accountID string) []string {
+func (s *Store) OrdersByAccount(accountID string) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []string
@@ -354,7 +358,7 @@ func (s *Store) OrdersByAccount(accountID string) []string {
 			out = append(out, id)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // UpdateOrder changes an order atomically. The change is made on a copy,
@@ -364,7 +368,7 @@ func (s *Store) UpdateOrder(id string, f func(*Order) error) error {
 	defer s.mu.Unlock()
 	o, ok := s.orders[id]
 	if !ok {
-		return errors.New("no such order")
+		return fmt.Errorf("order %s: %w", id, ErrNotFound)
 	}
 	c := copyOrder(o)
 	if err := f(&c); err != nil {
@@ -398,7 +402,7 @@ func (s *Store) NewAuthz(z Authz) (Authz, error) {
 
 // ValidAuthzNames returns the names an account holds valid, unexpired
 // authorizations for; a wildcard authorization appears as "*.<name>".
-func (s *Store) ValidAuthzNames(accountID string, now time.Time) map[string]bool {
+func (s *Store) ValidAuthzNames(accountID string, now time.Time) (map[string]bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := map[string]bool{}
@@ -411,12 +415,12 @@ func (s *Store) ValidAuthzNames(accountID string, now time.Time) map[string]bool
 			}
 		}
 	}
-	return names
+	return names, nil
 }
 
 // Processing returns the authorizations that have a challenge being
 // validated: after a restart their validation must be resumed.
-func (s *Store) Processing() []Authz {
+func (s *Store) Processing() ([]Authz, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Authz
@@ -428,7 +432,7 @@ func (s *Store) Processing() []Authz {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *Store) copyAuthz(z *Authz) Authz {
@@ -438,29 +442,29 @@ func (s *Store) copyAuthz(z *Authz) Authz {
 }
 
 // Authz returns a copy of an authorization.
-func (s *Store) Authz(id string) (Authz, bool) {
+func (s *Store) Authz(id string) (Authz, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	z, ok := s.authzs[id]
 	if !ok {
-		return Authz{}, false
+		return Authz{}, ErrNotFound
 	}
-	return s.copyAuthz(z), true
+	return s.copyAuthz(z), nil
 }
 
 // AuthzForChallenge finds the authorization a challenge belongs to.
-func (s *Store) AuthzForChallenge(challengeID string) (Authz, bool) {
+func (s *Store) AuthzForChallenge(challengeID string) (Authz, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	zid, ok := s.challenges[challengeID]
 	if !ok {
-		return Authz{}, false
+		return Authz{}, ErrNotFound
 	}
 	z, ok := s.authzs[zid]
 	if !ok {
-		return Authz{}, false
+		return Authz{}, ErrNotFound
 	}
-	return s.copyAuthz(z), true
+	return s.copyAuthz(z), nil
 }
 
 // UpdateAuthz changes an authorization atomically, on a copy (see
@@ -470,7 +474,7 @@ func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 	defer s.mu.Unlock()
 	z, ok := s.authzs[id]
 	if !ok {
-		return errors.New("no such authorization")
+		return fmt.Errorf("authorization %s: %w", id, ErrNotFound)
 	}
 	c := s.copyAuthz(z)
 	if err := f(&c); err != nil {
@@ -484,7 +488,7 @@ func (s *Store) UpdateAuthz(id string, f func(*Authz) error) error {
 }
 
 // Sweep drops expired orders and authorizations.
-func (s *Store) Sweep(now time.Time) {
+func (s *Store) Sweep(now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, o := range s.orders {
@@ -502,6 +506,7 @@ func (s *Store) Sweep(now time.Time) {
 			_ = os.Remove(filepath.Join(s.dir, "authz", id+".json"))
 		}
 	}
+	return nil
 }
 
 var serialRE = regexp.MustCompile(`^[0-9a-f]{1,64}$`)
@@ -542,19 +547,22 @@ type CertRecord struct {
 }
 
 // Cert returns a persisted certificate.
-func (s *Store) Cert(serial string) (CertRecord, bool) {
+func (s *Store) Cert(serial string) (CertRecord, error) {
 	if !serialRE.MatchString(serial) {
-		return CertRecord{}, false
+		return CertRecord{}, ErrNotFound
 	}
 	b, err := os.ReadFile(filepath.Join(s.dir, "certs", serial+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return CertRecord{}, ErrNotFound
+	}
 	if err != nil {
-		return CertRecord{}, false
+		return CertRecord{}, err
 	}
 	var f certFile
-	if json.Unmarshal(b, &f) != nil {
-		return CertRecord{}, false
+	if err := json.Unmarshal(b, &f); err != nil {
+		return CertRecord{}, fmt.Errorf("certificate %s is corrupt: %w", serial, err)
 	}
-	return CertRecord{PEM: f.PEM, Account: f.Account, Revoked: f.Revoked}, true
+	return CertRecord{PEM: f.PEM, Account: f.Account, Revoked: f.Revoked}, nil
 }
 
 // MarkRevoked records a revocation; already reports a previous one.
@@ -567,7 +575,7 @@ func (s *Store) MarkRevoked(serial string) (already bool, err error) {
 	path := filepath.Join(s.dir, "certs", serial+".json")
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return false, fmt.Errorf("unknown certificate %s", serial)
+		return false, fmt.Errorf("certificate %s: %w", serial, ErrNotFound)
 	}
 	var f certFile
 	if err := json.Unmarshal(b, &f); err != nil {

@@ -52,7 +52,7 @@ func TestEABWithXCryptoACME(t *testing.T) {
 		t.Fatalf("register with EAB: %v", err)
 	}
 	id := a.URI[len(e.srv.URL+"/acme/acct/"):]
-	if acct, ok := e.acme.st.AccountByID(id); !ok || acct.EABKeyID != "team-a" {
+	if acct, err := e.acme.st.AccountByID(id); err != nil || acct.EABKeyID != "team-a" {
 		t.Fatalf("the account must record its EAB key ID: %+v", acct)
 	}
 	// An existing account key finds its account without a binding.
