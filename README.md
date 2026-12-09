@@ -93,10 +93,10 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
 | Test | What it proves |
 |---|---|
 | **Conformance** | A full issuance driven by `golang.org/x/crypto/acme`, an independent ACME client: register, order two names, real HTTP-01 validation, finalize, download, ARI, revoke. The chain verifies to the root. |
-| **Rejections** | Raw hand-signed JWS requests: a replayed nonce, a URL for another endpoint, `jwk` where `kid` is required and the reverse, an unknown account, an alg/key mismatch, finalizing before ready, a CSR naming something extra, wildcard and IP identifiers, validity windows longer than the maximum. The JOSE parser's own tests add an unknown `crit`, trailing data, case-variant member names and oversized RSA keys. |
+| **Rejections** | Raw hand-signed JWS requests: a replayed nonce, a URL for another endpoint, `jwk` where `kid` is required and the reverse, an unknown account, an alg/key mismatch, finalizing before ready, a CSR naming something extra, IP identifiers and misplaced wildcards (`*.test`, `a.*.b.test`), validity windows longer than the maximum. The JOSE parser's own tests add an unknown `crit`, trailing data, case-variant member names and oversized RSA keys. |
 | **External Account Binding** | `x/crypto/acme` registers with a valid binding. Refused: no binding when one is required, an unknown key ID, the wrong HMAC key, `alg: none` or a signature algorithm, the URL of another endpoint, and a valid binding carrying someone else's key (mutation-checked). Revocation by an account authorized for only some of the names, or with expired authorizations, is refused too. |
 | **Hostile HTTP-01** | A wrong body, a 404, a 2 MB body, a redirect loop, a redirect to another port, a redirect off the challenge path, a responder that never answers. Each marks the challenge and order invalid. Errors carry neither the redirect target nor the raw network error. |
-| **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME all validate. A wrong value, NXDOMAIN and a resolver that never answers fail within the timeout, with errors that name no resolver. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
+| **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME chain answered in one response all validate. A wrong value, NXDOMAIN and a resolver that never answers fail within the timeout, with errors that name no resolver. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
 | **Chaos (kind + cert-manager)** | The run above. It asserts at least 3 renewals, no expired certificate, the same root, and a served chain that verifies against it. With `renewBefore: 58m`, the renewal count is the real signal. |
@@ -131,7 +131,10 @@ shortca serve --state ./state --tls-names ca.internal --lifetime 24h --require-e
 
 For `dns-01` (and so for wildcards), shortca looks up `_acme-challenge.<name>` TXT records. Point
 `--dns-resolver host:port` at the zone's authoritative server: a caching resolver may still hold the "no such
-record" answer from before the record was published.
+record" answer from before the record was published. One resolver serves every lookup, so it must answer for all the zones you issue
+in. A CNAME (delegating `_acme-challenge` to another zone) works only when the resolver returns the whole chain,
+as a recursive resolver does; an authoritative server without recursion answers it with the CNAME alone, and
+the validation fails.
 
 shortca serves HTTPS with a certificate from its own CA, renewed in place. To serve one managed elsewhere
 (cert-manager writing a Secret, say), pass `--tls-cert` and `--tls-key`: the files are re-read every 30
@@ -181,8 +184,11 @@ targets may be private addresses. Anyone who can reach it can do the following, 
   they ordered. Redirects are followed at most 10 times, and only to http, port 80, a host name (not an IP
   literal) and the same challenge path with no query, so a redirect cannot aim the request at another
   path or service.
+- **Make shortca look up the TXT record `_acme-challenge.<name>`** at its resolver, for names they ordered
+  (`dns-01`). Whoever can write that record can get a certificate for `<name>`, and for `*.<name>`: a wildcard
+  is only as safe as the zone's update access (cert-manager's RFC 2136 solver needs a key that can write it).
 - **Learn a coarse outcome:** whether the name resolved, whether port 80 accepted the connection, the HTTP
-  status, and whether the body matched. That much is inherent to useful HTTP-01 errors. The requester never
+  status, whether a TXT record existed, and whether the body or record matched. That much is inherent to useful HTTP-01 errors. The requester never
   sees an IP address, a raw network error or the response body; the details go to the server log.
 - **Use bounded resources.** Each account may hold 300 orders (orders expire after an hour). The whole CA
   holds at most 10,000 orders and 50,000 authorizations, and runs at most 64 validations at once. RSA keys

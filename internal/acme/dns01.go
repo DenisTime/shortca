@@ -12,7 +12,10 @@ import (
 // dns01 checks for a TXT record at _acme-challenge.<domain> holding
 // base64url(SHA-256(key authorization)) (RFC 8555 §8.4). Any matching
 // record validates; the strings of one record are joined (the resolver
-// does that); CNAMEs are followed by the resolver.
+// does that). A CNAME works only when the server returns the whole chain:
+// Go's resolver reads the TXT records in the answer and does not chase a
+// CNAME on its own, so an authoritative server without recursion that
+// answers with the CNAME alone fails the validation.
 //
 // With Options.DNSResolver every query goes to that server. Point it at
 // the zone's authoritative server: a caching resolver may hold a negative

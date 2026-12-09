@@ -12,7 +12,7 @@ NODE=$CLUSTER-control-plane
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=$ROOT/.demo
 CERT_MANAGER=${CERT_MANAGER:-v1.21.3}
-CHAOS_MINUTES=${CHAOS_MINUTES:-6}
+CHAOS_MINUTES=${CHAOS_MINUTES:-8} # the wildcard renews every ~2.3 minutes; 8 gives it 3 renewals
 CONTOUR=${CONTOUR:-v1.33.8}
 CERTS="app wild" # app.demo.test through http-01, *.demo.test through dns-01
 
@@ -59,6 +59,7 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
     --dry-run=client -o yaml | k apply -f - >/dev/null
   k -n cert-manager create secret generic bind-tsig-cm --from-literal=secret="$tsig" --dry-run=client -o yaml | k apply -f - >/dev/null
   k apply -f - <"$ROOT/hack/kind/bind.yaml" >/dev/null
+  k -n dns rollout restart deploy/bind >/dev/null # BIND reads the TSIG key only at start; a rerun of up changes it
   k -n dns rollout status deploy/bind --timeout=180s >/dev/null
   bind_ip=$(k -n dns get svc bind -o jsonpath='{.spec.clusterIP}')
   # The demo.test zone is not delegated anywhere, so cert-manager's

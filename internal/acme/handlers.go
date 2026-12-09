@@ -489,8 +489,10 @@ func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth string) 
 	switch typ {
 	case "dns-01":
 		err = s.dns01(s.ctx, domain, keyAuth)
-	default:
+	case "http-01":
 		err = s.http01(s.ctx, domain, token, keyAuth)
+	default: // fail closed: never fall back to a weaker check
+		err = &validationError{"unsupported challenge type " + typ, nil}
 	}
 	if s.ctx.Err() != nil {
 		// The server is stopping: this is not a failed validation. Leave
@@ -499,8 +501,14 @@ func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth string) 
 	}
 	now := s.o.Now()
 	_ = s.st.UpdateAuthz(authzID, func(z *store.Authz) error {
+		// The result counts only for the validation still in progress: the
+		// client may have deactivated the authorization meanwhile, and a
+		// late result must not bring it back.
+		if z.Status != store.StatusPending {
+			return nil
+		}
 		for i := range z.Challenges {
-			if z.Challenges[i].ID != challID {
+			if z.Challenges[i].ID != challID || z.Challenges[i].Status != store.StatusProcessing {
 				continue
 			}
 			if err != nil {

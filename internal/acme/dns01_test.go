@@ -2,15 +2,23 @@ package acme
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	xacme "golang.org/x/crypto/acme"
+
+	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/jose"
+	"github.com/DenisTime/shortca/internal/store"
 )
 
 // postGet fetches a resource with POST-as-GET.
@@ -176,7 +184,7 @@ func TestDNS01Records(t *testing.T) {
 	for name, publish := range map[string]func(d *dnsServer, rec string){
 		"stale and right": func(d *dnsServer, rec string) { d.setTXT("_acme-challenge.r.test.", "stale-value", rec) },
 		"split strings":   func(d *dnsServer, rec string) { d.setTXT("_acme-challenge.r.test.", rec[:10]+"\x00"+rec[10:]) },
-		"cname": func(d *dnsServer, rec string) {
+		"cname chain in one answer (a recursive resolver)": func(d *dnsServer, rec string) {
 			d.setCNAME("_acme-challenge.r.test.", "r.test.validation.example.")
 			d.setTXT("r.test.validation.example.", rec)
 		},
@@ -225,11 +233,17 @@ func TestDNS01Failures(t *testing.T) {
 					}
 				}
 			}
+			start := time.Now()
 			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			_, err := c.WaitAuthorization(wctx, o.AuthzURLs[0])
 			if err == nil {
 				t.Fatal("the validation must fail")
+			}
+			// x/crypto polls once a second; the 500 ms validation timeout,
+			// not the resolver's own retries (5 s each), must bound it.
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("the failure took %v: the validation timeout does not bound the lookup", d)
 			}
 			if msg := err.Error(); strings.Contains(msg, "127.0.0.1") || strings.Contains(msg, "lookup") {
 				t.Errorf("the error leaks resolver details: %q", msg)
@@ -259,5 +273,80 @@ func TestWildcardRevocationNeedsWildcardAuthz(t *testing.T) {
 	dnsAuthorize(t, wild, d, "*.w.test")
 	if err := wild.RevokeCert(context.Background(), nil, ders[0], xacme.CRLReasonUnspecified); err != nil {
 		t.Fatalf("a wildcard authorization must cover the wildcard certificate: %v", err)
+	}
+}
+
+// Final review, Important 1: a validation resumed after a restart runs the
+// challenge's own type. A wildcard's dns-01 challenge left "processing"
+// must be checked in DNS, never over HTTP, even when the HTTP responder
+// would serve the key authorization.
+func TestResumeValidatesByType(t *testing.T) {
+	dir := t.TempDir()
+	c, err := ca.Load(dir+"/ca", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir + "/store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	jwk, _ := jose.MarshalJWK(k.Public())
+	tp, _ := jose.Thumbprint(k.Public())
+	acct, _, _ := st.CreateAccount(tp, jwk, nil, "", time.Now())
+	z, _ := st.NewAuthz(store.Authz{AccountID: acct.ID, Identifier: "w.test", Wildcard: true, Status: store.StatusPending,
+		Expires: time.Now().Add(time.Hour), Challenges: []store.Challenge{{Type: "dns-01", Token: "tok-dns", Status: store.StatusProcessing}}})
+	keyAuth, _ := jose.KeyAuthorization("tok-dns", k.Public())
+
+	resp := &responder{answers: map[string]string{"tok-dns": keyAuth}} // HTTP would pass
+	rs := httptest.NewServer(resp)
+	defer rs.Close()
+	d := newDNSServer(t) // DNS has no record: the only correct outcome is invalid
+	srv := New(c, st, Options{BaseURL: "http://unused", HTTP01Address: rs.Listener.Addr().String(), DNSResolver: d.addr})
+	defer srv.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got, _ := st.Authz(z.ID)
+		if got.Status != store.StatusPending {
+			if got.Status != store.StatusInvalid {
+				t.Fatalf("resumed wildcard authorization is %q: it was validated over HTTP", got.Status)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the resumed validation never finished")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Final review (re-graded): a validation result that arrives after the
+// client deactivated the authorization must not bring it back.
+func TestLateResultDoesNotReviveDeactivatedAuthz(t *testing.T) {
+	e := newEnv(t)
+	release := make(chan struct{})
+	c, r := registered(t, e)
+	ctx := context.Background()
+	o, _ := c.AuthorizeOrder(ctx, xacme.DomainIDs("late.test"))
+	z, _ := c.GetAuthorization(ctx, o.AuthzURLs[0])
+	var ch *xacme.Challenge
+	for _, x := range z.Challenges {
+		if x.Type == "http-01" {
+			ch = x
+		}
+	}
+	ka, _ := c.HTTP01ChallengeResponse(ch.Token)
+	e.resp.handler = func(w http.ResponseWriter, _ *http.Request) { <-release; _, _ = w.Write([]byte(ka)) }
+	if _, err := c.Accept(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, m, _ := r.post(o.AuthzURLs[0], r.nonce(), nil, []byte(`{"status":"deactivated"}`)); m["status"] != "deactivated" {
+		t.Fatalf("deactivate: %v", m)
+	}
+	close(release)
+	time.Sleep(500 * time.Millisecond)
+	if got := r.postGet(o.AuthzURLs[0]); got["status"] != "deactivated" {
+		t.Fatalf("a late validation result revived the deactivated authorization: %v", got["status"])
 	}
 }
