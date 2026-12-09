@@ -1,0 +1,44 @@
+# PostgreSQL for the HA demo: one instance, the remaining single point of
+# failure (run it highly available in production, e.g. with CloudNativePG).
+# hack/kind-demo.sh creates the Secret shortca-db.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: shortca
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - {name: POSTGRES_USER, value: shortca}
+            - {name: POSTGRES_DB, value: shortca}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: shortca-db, key: password}}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec: {command: [pg_isready, -U, shortca]}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - {name: data, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: shortca
+spec:
+  selector: {app: postgres}
+  ports:
+    - port: 5432

@@ -11,13 +11,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres: # the PostgreSQL store, its contract tests and the HA chaos test (never skipped in CI)
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      SHORTCA_TEST_DATABASE_URL: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - name: tests (RFC 8555 conformance against x/crypto/acme, chaos test with CA restarts)
+      - name: tests (RFC 8555 conformance against x/crypto/acme, chaos tests with SIGKILLed CAs, store contract on files and PostgreSQL)
         run: go test -race -count=1 -coverpkg=./internal/...,./cmd/... -coverprofile=cover.out ./...
       - run: go tool cover -func=cover.out | tail -1
       - uses: golangci/golangci-lint-action@v9
@@ -25,16 +35,22 @@ jobs:
           version: v2.12
 
   kind-chaos:
-    # shortca behind cert-manager in kind; the CA pod is deleted every minute
-    # while a 1-hour certificate renews about once a minute.
+    # shortca behind cert-manager in kind, renewing app.demo.test (http-01)
+    # and *.demo.test (dns-01) about every minute or two while it is
+    # SIGKILLed: single = one replica on a volume, killed every 60 s;
+    # ha = three replicas on PostgreSQL, a random one killed every 20 s.
     runs-on: ubuntu-latest
     needs: test
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [single, ha]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: go install sigs.k8s.io/kind@v0.33.0
-      - run: hack/kind-demo.sh up
+      - run: MODE=${{ matrix.mode }} hack/kind-demo.sh up
       - run: CHAOS_MINUTES=8 hack/kind-demo.sh chaos

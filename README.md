@@ -83,10 +83,48 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
   authorization, challenge and issued certificate is a file, written atomically (temp file, fsync, rename,
   directory fsync). A restart finishes whatever the crash interrupted: validations and issuances. The root
   never changes, so every client's trust bundle stays valid.
-- **Nonces are the exception, by design.** They are single-use and die with the process, so after a
-  restart clients get `badNonce` and retry (RFC 8555 §6.5). Client retry backoff matters here:
+- **Nonces are the exception, by design.** On a single replica they are single-use and die with the
+  process, so after a restart clients get `badNonce` and retry (RFC 8555 §6.5); with a database they are
+  shared by every replica. Client retry backoff matters here:
   `x/crypto/acme` defaults to 1 s, 2 s, 4 s. That is irrelevant for real lifetimes, but it would eat a
   12-second certificate's renewal window, so the test clients use 100 ms.
+
+## Several replicas, one database
+
+```
+01:49:00  chaos for 8 minutes: a random one of the 3 shortca replicas is SIGKILLed every 20s
+01:49:01  killed shortca-6c8b57b969-fs8pw (#1); revisions: app 1, wild 1
+01:49:23  killed shortca-6c8b57b969-hvgpx (#2); revisions: app 2, wild 1
+01:49:45  killed shortca-6c8b57b969-x5f4s (#3); revisions: app 2, wild 1
+          … 17 more kills, one every ~22 s …
+01:56:20  killed shortca-6c8b57b969-5s8tb (#21); revisions: app 7, wild 4
+01:56:42  killed shortca-6c8b57b969-9hnq7 (#22); revisions: app 7, wild 4
+01:57:04  summary app: CA killed 22 times; revisions 1 -> 7 (6 renewals); expired observations: 0
+01:57:05  summary wild: CA killed 22 times; revisions 1 -> 5 (4 renewals); expired observations: 0
+01:57:05  PASS: both certificates never expired, kept renewing, chains verify against the same root
+```
+
+That is the same demo with `MODE=ha`: three shortca replicas on PostgreSQL behind a Service, a random one
+SIGKILLed every 20 seconds. With `--database-url` and `--kek-file`, shortca runs as any number of active
+replicas:
+
+- **Everything is shared.** Accounts, orders, authorizations, certificates and nonces live in the database (a
+  nonce from one replica works once, on any replica). So does the CA itself: the root and the intermediates,
+  with their private keys sealed with AES-256-GCM under the key-encryption key, which never enters the
+  database. Replicas starting together on an empty database create one root, under an advisory lock, and an
+  intermediate rotated by one replica is picked up by the others within a minute.
+- **Unfinished work has a lease.** The replica that starts a validation or an issuance leases it (20
+  seconds, renewed when the check actually starts). Every replica looks for expired leases every 2 seconds
+  and finishes that work, using `FOR UPDATE SKIP LOCKED` so concurrent claims split it. A result is written
+  only by the holder of the current lease token, so a replica that was merely paused cannot overwrite a newer
+  result. A restarted replica takes back its own unfinished work at once: its replica ID is its pod name,
+  which survives a container restart.
+- **The same transitions.** Every state change is a row-locked transaction with the file store's guards,
+  and one contract test suite runs against both stores.
+- **Outages are answered, not hung.** With the database down, requests fail within seconds with a 503
+  (ACME clients retry those) that names no database; service resumes by itself when it comes back.
+- **The limit.** PostgreSQL is now the single point of failure: run it highly available (CloudNativePG or a
+  managed service). The new-account rate limit counts per replica.
 
 ## Proven, not claimed
 
@@ -99,7 +137,12 @@ certificate expire before it was issued. Skew is now `min(1 minute, lifetime/10)
 | **dns-01 and wildcards** | `x/crypto/acme` gets a `*.w.test` certificate through `dns-01` against an in-process DNS server, and it verifies for `api.w.test`. A stale record beside the right one, a record split into several strings, and a CNAME chain answered in one response all validate. A wrong value, NXDOMAIN and a resolver that never answers fail within the timeout, with errors that name no resolver. A wildcard offers only `dns-01`; `*.test` and wildcards in other positions are refused; an authorization for `w.test` cannot revoke a `*.w.test` certificate. |
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
-| **Chaos (kind + cert-manager)** | The run above. It asserts at least 3 renewals, no expired certificate, the same root, and a served chain that verifies against it. With `renewBefore: 58m`, the renewal count is the real signal. |
+| **Store contract** | One suite runs against the file store and PostgreSQL: accounts, orders, authorizations, persistence across a restart, sweeping, pruning bounds, leases. Twenty racing transitions have exactly one winner (mutation: without the row lock, four). |
+| **Leases** | A validation whose lease is taken over while it runs does not write its result. On PostgreSQL, a replica finishes a dead replica's validation once its lease expires, and never touches it before (each mutation-checked). |
+| **CA in the database** | No row holds a private key in the clear, and a wrong key-encryption key is refused. Three replicas bootstrapping at once create one root (mutation: without the advisory lock, different roots). A rotation by one replica is adopted by another. |
+| **Database outage** | A 503 within the operation timeout, no database detail in the problem, and recovery without a restart. |
+| **HA chaos (in-process)** | 3 replica processes on one database behind a load balancer, a random one SIGKILLed every second for 36 s, 4 clients with 12-second certificates, 200 ms of HTTP-01 latency: `35 SIGKILLs; renewals per client: 4,4,4,4; expired certificates held: 0; requests served per replica: 81, 58, 69`, and nothing left unfinished (mutation: with lease claiming disabled, a certificate expires and validations stay stuck). |
+| **Chaos (kind + cert-manager)** | The runs above, single and HA, both in CI. It asserts at least 3 renewals, no expired certificate, the same root, and a served chain that verifies against it. With `renewBefore: 58m`, the renewal count is the real signal. |
 
 Several of these were mutation-checked: disabling nonce reuse checks, URL binding, the HTTP-01 body
 comparison, the issuance resume or the rotation recovery makes the suite fail.
@@ -161,7 +204,15 @@ spec:
       - http01: {ingress: {ingressClassName: contour}}
 ```
 
-`hack/kind-demo.sh up && hack/kind-demo.sh chaos` builds the whole demo locally: kind, Contour (pinned),
+Several replicas share one PostgreSQL database and a key-encryption key:
+
+```sh
+openssl rand -base64 32 > kek            # keep it like a CA key: it unseals the CA's keys
+shortca serve --database-url postgres://shortca@db/shortca --kek-file kek --tls-names ca.internal \
+              --require-eab --eab-keys eab-keys        # the same on every replica, behind one Service
+```
+
+`hack/kind-demo.sh up && hack/kind-demo.sh chaos` (or `MODE=ha hack/kind-demo.sh up`) builds the whole demo locally: kind, Contour (pinned),
 cert-manager, and shortca on a persistent volume, with External Account Binding required. It also runs BIND as
 the authoritative server for `demo.test`, so a `*.demo.test` certificate renews through `dns-01`: cert-manager's
 RFC 2136 solver writes the TXT records with a TSIG-signed update, and shortca reads them from BIND.
@@ -195,16 +246,17 @@ targets may be private addresses. Anyone who can reach it can do the following, 
   must be 2048 to 4096 bits with e = 65537, checked before any signature, so a huge key cannot burn CPU.
   Past a limit, requests get `rateLimited` with `Retry-After`.
 
-The root and intermediate keys are stored mode 0600 in the state directory. The root key stays online,
-because shortca rotates its own intermediate. Protect that volume like the CA it is.
+The root and intermediate keys are stored mode 0600 in the state directory, or, with `--database-url`, sealed
+with AES-256-GCM under the key-encryption key, each bound to its name. The root key stays online, because
+shortca rotates its own intermediate. Protect that volume, or the key-encryption key, like the CA it is.
 
 ## Scope
 
 - **Not included:**
   - certificate transparency;
   - CRL or OCSP (revocations are recorded and reflected in ARI; short lifetimes are the revocation story);
-  - more than one replica (state is a local directory).
+  - high availability of PostgreSQL itself.
 - **Not automated:** replacing the root itself, which is valid for 10 years.
-- **Roadmap:** a database backend for high availability, and ARI-driven renewal in the demo.
+- **Roadmap:** ARI-driven renewal in the demo.
 
 MIT licensed.

@@ -15,6 +15,9 @@ CERT_MANAGER=${CERT_MANAGER:-v1.21.3}
 CHAOS_MINUTES=${CHAOS_MINUTES:-8} # the wildcard renews every ~2.3 minutes; 8 gives it 3 renewals
 CONTOUR=${CONTOUR:-v1.33.8}
 CERTS="app wild" # app.demo.test through http-01, *.demo.test through dns-01
+# MODE=single: one replica, state on a volume; a SIGKILL every 60 s.
+# MODE=ha: three replicas on PostgreSQL; a random replica SIGKILLed every 20 s.
+MODE=${MODE:-single}
 
 k() { docker exec -i "$NODE" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
@@ -77,10 +80,25 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
   k -n shortca create secret generic shortca-eab --from-literal=keys="demo $eab" --dry-run=client -o yaml | k apply -f - >/dev/null
   k -n cert-manager create secret generic shortca-eab-hmac --from-literal=secret="$eab" --dry-run=client -o yaml | k apply -f - >/dev/null
 
-  log "deploying shortca"
-  k apply -f - <"$ROOT/hack/kind/shortca.yaml" >/dev/null
-  k -n shortca rollout status deploy/shortca --timeout=180s >/dev/null
-  k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root.pem"
+  echo "$MODE" >"$WORK/mode"
+  if [ "$MODE" = ha ]; then
+    log "HA: PostgreSQL, a key-encryption key, and three shortca replicas"
+    local pw url
+    pw=$(head -c 24 /dev/urandom | base64 -w0 | tr '+/' '-_')
+    url="postgres://shortca:$pw@postgres.shortca.svc:5432/shortca?sslmode=disable"
+    k -n shortca create secret generic shortca-db --from-literal=password="$pw" --from-literal=url="$url" --dry-run=client -o yaml | k apply -f - >/dev/null
+    k -n shortca create secret generic shortca-kek --from-literal=kek="$(head -c 32 /dev/urandom | base64 -w0)" --dry-run=client -o yaml | k apply -f - >/dev/null
+    k apply -f - <"$ROOT/hack/kind/postgres.yaml" >/dev/null
+    k -n shortca rollout status statefulset/postgres --timeout=180s >/dev/null
+    k apply -f - <"$ROOT/hack/kind/shortca-ha.yaml" >/dev/null
+    k -n shortca rollout status deploy/shortca --timeout=180s >/dev/null
+    k -n shortca exec deploy/shortca -- /shortca root --database-url "$url" --kek-file /kek/kek >"$WORK/root.pem"
+  else
+    log "deploying shortca"
+    k apply -f - <"$ROOT/hack/kind/shortca.yaml" >/dev/null
+    k -n shortca rollout status deploy/shortca --timeout=180s >/dev/null
+    k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root.pem"
+  fi
   bundle=$(base64 -w0 <"$WORK/root.pem")
   for _ in $(seq 1 30); do
     sed -e "s|ROOT_CA_BUNDLE|$bundle|" -e "s|BIND_ADDRESS|$bind_ip:53|" "$ROOT/hack/kind/issuer.yaml" | k apply -f - >/dev/null 2>&1 && break
@@ -93,6 +111,25 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
   done
 }
 
+# kill_one SIGKILLs shortca: the one process (single), or one replica chosen
+# at random (ha; all replicas share the node, so it goes by container, not
+# by process name). Sets victim.
+kill_one() {
+  local cid pid
+  if [ "$1" = ha ]; then
+    cid=$(docker exec "$NODE" crictl ps --name '^shortca$' --state running -q | shuf -n1)
+    [ -n "$cid" ] || return 1
+    pid=$(docker exec "$NODE" crictl inspect --output go-template --template '{{.info.pid}}' "$cid")
+    victim=$(docker exec "$NODE" crictl inspect --output go-template --template '{{index .status.labels "io.kubernetes.pod.name"}}' "$cid")
+    docker exec "$NODE" kill -9 "$pid" || return 1
+    k -n shortca delete pod "$victim" --wait=false >/dev/null
+    return 0
+  fi
+  victim=shortca
+  docker exec "$NODE" pkill -9 -f '^/shortca serve' || return 1
+  k -n shortca delete pod -l app=shortca --wait=false >/dev/null
+}
+
 chaos() {
   local start end now next_kill=0 kills=0 ok=1 c notafter
   declare -A rev0 expired
@@ -100,9 +137,17 @@ chaos() {
     rev0[$c]=$(k -n demo get certificate "$c" -o jsonpath='{.status.revision}')
     expired[$c]=0
   done
+  local mode every
+  mode=$(cat "$WORK/mode" 2>/dev/null || echo single)
+  every=60
+  [ "$mode" = ha ] && every=20
   start=$(date +%s)
   end=$((start + CHAOS_MINUTES * 60))
-  log "chaos for $CHAOS_MINUTES minutes: the shortca process is SIGKILLed every 60s"
+  if [ "$mode" = ha ]; then
+    log "chaos for $CHAOS_MINUTES minutes: a random one of the 3 shortca replicas is SIGKILLed every ${every}s"
+  else
+    log "chaos for $CHAOS_MINUTES minutes: the shortca process is SIGKILLed every ${every}s"
+  fi
   while [ "$(date +%s)" -lt "$end" ]; do
     now=$(date +%s)
     for c in $CERTS; do
@@ -117,17 +162,21 @@ chaos() {
       # (deleting the pod would send SIGTERM and let shortca stop gracefully).
       # Then delete the dead pod, so the replacement starts at once instead of
       # waiting out kubelet's growing restart backoff.
-      if docker exec "$NODE" pkill -9 -f '^/shortca serve'; then
-        k -n shortca delete pod -l app=shortca --wait=false >/dev/null
+      if kill_one "$mode"; then
         kills=$((kills + 1))
-        log "killed shortca (#$kills); revisions: app $(k -n demo get certificate app -o jsonpath='{.status.revision}'), wild $(k -n demo get certificate wild -o jsonpath='{.status.revision}')"
+        log "killed $victim (#$kills); revisions: app $(k -n demo get certificate app -o jsonpath='{.status.revision}'), wild $(k -n demo get certificate wild -o jsonpath='{.status.revision}')"
       fi
-      next_kill=$((now + 60))
+      next_kill=$((now + every))
     fi
     sleep 5
   done
   k -n shortca rollout status deploy/shortca --timeout=120s >/dev/null
-  k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root-after.pem"
+  if [ "$mode" = ha ]; then
+    k -n shortca exec deploy/shortca -- /shortca root --database-url "$(k -n shortca get secret shortca-db -o jsonpath='{.data.url}' | base64 -d)" \
+      --kek-file /kek/kek >"$WORK/root-after.pem"
+  else
+    k -n shortca exec deploy/shortca -- /shortca root --state /state >"$WORK/root-after.pem"
+  fi
   cmp -s "$WORK/root.pem" "$WORK/root-after.pem" || { log "FAIL: the root changed across restarts"; ok=0; }
   for c in $CERTS; do
     local rev1

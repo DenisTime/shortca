@@ -1,0 +1,65 @@
+# shortca with three replicas sharing PostgreSQL (hack/kind/postgres.yaml):
+# the CA's keys, sealed under the key-encryption key, and every account,
+# order and certificate live in the database, so any replica serves any
+# request and finishes the work of one that died. hack/kind-demo.sh creates
+# the Secrets shortca-db (the database URL), shortca-kek and shortca-eab.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shortca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shortca
+  namespace: shortca
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: shortca}
+  template:
+    metadata:
+      labels: {app: shortca}
+    spec:
+      containers:
+        - name: shortca
+          image: shortca:dev
+          imagePullPolicy: Never
+          env:
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: shortca-db, key: url}}
+          args:
+            - serve
+            - --database-url=$(DATABASE_URL)
+            - --kek-file=/kek/kek
+            - --listen=:14000
+            - --tls-names=shortca.shortca.svc,shortca.shortca.svc.cluster.local
+            - --base-url=https://shortca.shortca.svc:14000
+            - --lifetime=1h
+            - --require-eab
+            - --eab-keys=/eab/keys
+            - --dns-resolver=bind.dns.svc.cluster.local:53
+          ports:
+            - containerPort: 14000
+          readinessProbe:
+            httpGet: {path: /healthz, port: 14000, scheme: HTTPS}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: kek, mountPath: /kek, readOnly: true}
+            - {name: eab, mountPath: /eab, readOnly: true}
+      volumes:
+        - name: kek # the key-encryption key: the database never sees a private key in the clear
+          secret: {secretName: shortca-kek}
+        - name: eab
+          secret: {secretName: shortca-eab}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shortca
+  namespace: shortca
+spec:
+  selector: {app: shortca}
+  ports:
+    - port: 14000
+      targetPort: 14000
