@@ -5,6 +5,7 @@ package ca
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -17,6 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -29,7 +31,7 @@ import (
 // CA is a loaded root and intermediate. The intermediate is rotated (see
 // Rotate), so it is read under a lock.
 type CA struct {
-	dir      string
+	files    Files
 	root     *x509.Certificate
 	mu       sync.RWMutex
 	inter    *x509.Certificate
@@ -43,36 +45,35 @@ func Load(dir string, now time.Time) (*CA, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	rootPath := filepath.Join(dir, "root.pem")
-	if _, err := os.Stat(rootPath); errors.Is(err, os.ErrNotExist) {
-		if err := create(dir, now); err != nil {
+	return LoadFiles(Dir(dir), now)
+}
+
+// LoadFiles is Load on any Files. Creating the CA happens under the files'
+// lock, so replicas starting together on an empty database create one root.
+func LoadFiles(f Files, now time.Time) (*CA, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	unlock, err := f.Lock(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("locking the CA: %w", err)
+	}
+	c, err := func() (*CA, error) {
+		defer unlock()
+		if _, err := f.Read("root.pem"); errors.Is(err, fs.ErrNotExist) {
+			if err := create(f, now); err != nil {
+				return nil, err
+			}
+		} else if err != nil {
 			return nil, err
 		}
-	}
-	if err := promote(dir); err != nil {
-		return nil, fmt.Errorf("finishing an intermediate rotation: %w", err)
-	}
-	root, err := readCert(rootPath)
+		if err := promote(f); err != nil {
+			return nil, fmt.Errorf("finishing an intermediate rotation: %w", err)
+		}
+		c := &CA{files: f}
+		return c, c.load()
+	}()
 	if err != nil {
 		return nil, err
-	}
-	inter, err := readCert(filepath.Join(dir, "intermediate.pem"))
-	if err != nil {
-		return nil, err
-	}
-	key, err := readKey(filepath.Join(dir, "intermediate.key"))
-	if err != nil {
-		return nil, err
-	}
-	if err := inter.CheckSignatureFrom(root); err != nil {
-		return nil, fmt.Errorf("intermediate is not signed by the root: %w", err)
-	}
-	if !samePublicKey(inter.PublicKey, key.Public()) {
-		return nil, errors.New("intermediate.key does not match intermediate.pem")
-	}
-	c := &CA{dir: dir, root: root, inter: inter, interKey: key}
-	if p, err := readCert(filepath.Join(dir, "intermediate-prev.pem")); err == nil {
-		c.prev = p
 	}
 	if _, err := c.Rotate(now); err != nil {
 		return nil, err
@@ -80,24 +81,89 @@ func Load(dir string, now time.Time) (*CA, error) {
 	return c, nil
 }
 
+// load reads the root and intermediates from the files into c.
+func (c *CA) load() error {
+	root, err := readCert(c.files, "root.pem")
+	if err != nil {
+		return err
+	}
+	inter, err := readCert(c.files, "intermediate.pem")
+	if err != nil {
+		return err
+	}
+	key, err := readKey(c.files, "intermediate.key")
+	if err != nil {
+		return err
+	}
+	if err := inter.CheckSignatureFrom(root); err != nil {
+		return fmt.Errorf("intermediate is not signed by the root: %w", err)
+	}
+	if !samePublicKey(inter.PublicKey, key.Public()) {
+		return errors.New("intermediate.key does not match intermediate.pem")
+	}
+	if c.root != nil && !c.root.Equal(root) {
+		return errors.New("the root changed underneath a running CA")
+	}
+	var prev *x509.Certificate
+	if p, err := readCert(c.files, "intermediate-prev.pem"); err == nil {
+		prev = p
+	}
+	c.root, c.inter, c.interKey, c.prev = root, inter, key, prev
+	return nil
+}
+
+// Reload picks up an intermediate another replica rotated in.
+func (c *CA) Reload() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	unlock, err := c.files.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.load()
+}
+
 func samePublicKey(a, b any) bool {
 	x, ok := a.(interface{ Equal(crypto.PublicKey) bool })
 	return ok && x.Equal(b)
+}
+
+// due reports whether the intermediate has a third of its life or less left.
+func due(inter *x509.Certificate, now time.Time) bool {
+	life := inter.NotAfter.Sub(inter.NotBefore)
+	return !now.Before(inter.NotBefore.Add(life * 2 / 3))
 }
 
 // Rotate replaces the intermediate once a third of its life is left, so
 // issuance never runs into its expiry (notAfter is clamped to it). The new
 // one is signed with the root key; the previous one is kept, because the
 // certificates it issued are still valid and may be revoked or queried
-// through ARI. It reports whether it rotated.
+// through ARI. Under the files' lock it first reloads, so of several
+// replicas finding a rotation due, one rotates and the others adopt it. It
+// reports whether this call rotated.
 func (c *CA) Rotate(now time.Time) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	life := c.inter.NotAfter.Sub(c.inter.NotBefore)
-	if now.Before(c.inter.NotBefore.Add(life * 2 / 3)) {
+	if !due(c.inter, now) {
 		return false, nil
 	}
-	rootKey, err := readKey(filepath.Join(c.dir, "root.key"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	unlock, err := c.files.Lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if err := c.load(); err != nil {
+		return false, err
+	}
+	if !due(c.inter, now) {
+		return false, nil // another replica rotated meanwhile
+	}
+	rootKey, err := readKey(c.files, "root.key")
 	if err != nil {
 		return false, fmt.Errorf("rotating the intermediate needs the root key: %w", err)
 	}
@@ -117,24 +183,21 @@ func (c *CA) Rotate(now time.Time) (bool, error) {
 		return false, err
 	}
 	staged := append(pemCert(der), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})...)
-	if err := writeFile(filepath.Join(c.dir, "intermediate-next.pem"), staged, 0o600); err != nil {
+	if err := c.files.Write("intermediate-next.pem", staged, true); err != nil {
 		return false, err
 	}
-	if err := promote(c.dir); err != nil {
+	if err := promote(c.files); err != nil {
 		return false, err
 	}
-	inter, _ := x509.ParseCertificate(der)
-	c.prev, c.inter, c.interKey = c.inter, inter, key
-	return true, nil
+	return true, c.load()
 }
 
 // promote installs a staged intermediate (intermediate-next.pem: cert and
 // key in one atomically written file). Every step is idempotent, so a
 // crash anywhere is finished by the next Load.
-func promote(dir string) error {
-	next := filepath.Join(dir, "intermediate-next.pem")
-	b, err := os.ReadFile(next)
-	if errors.Is(err, os.ErrNotExist) {
+func promote(f Files) error {
+	b, err := f.Read("intermediate-next.pem")
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -145,25 +208,22 @@ func promote(dir string) error {
 	if certBlock == nil || keyBlock == nil {
 		return errors.New("intermediate-next.pem is corrupt")
 	}
-	cur, err := os.ReadFile(filepath.Join(dir, "intermediate.pem"))
+	cur, err := f.Read("intermediate.pem")
 	if err != nil {
 		return err
 	}
 	if curBlock, _ := pem.Decode(cur); curBlock == nil || !bytes.Equal(curBlock.Bytes, certBlock.Bytes) {
-		if err := writeFile(filepath.Join(dir, "intermediate-prev.pem"), cur, 0o644); err != nil {
+		if err := f.Write("intermediate-prev.pem", cur, false); err != nil {
 			return err
 		}
 	}
-	if err := writeFile(filepath.Join(dir, "intermediate.key"), pem.EncodeToMemory(keyBlock), 0o600); err != nil {
+	if err := f.Write("intermediate.key", pem.EncodeToMemory(keyBlock), true); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(dir, "intermediate.pem"), pem.EncodeToMemory(certBlock), 0o644); err != nil {
+	if err := f.Write("intermediate.pem", pem.EncodeToMemory(certBlock), false); err != nil {
 		return err
 	}
-	if err := os.Remove(next); err != nil {
-		return err
-	}
-	return syncDir(dir)
+	return f.Remove("intermediate-next.pem")
 }
 
 func newIntermediate(root *x509.Certificate, rootKey crypto.Signer, notBefore, notAfter time.Time) (crypto.Signer, []byte, error) {
@@ -182,7 +242,7 @@ func newIntermediate(root *x509.Certificate, rootKey crypto.Signer, notBefore, n
 	return key, der, err
 }
 
-func create(dir string, now time.Time) error {
+func create(f Files, now time.Time) error {
 	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return err
@@ -203,16 +263,16 @@ func create(dir string, now time.Time) error {
 		return err
 	}
 	// Keys first, root.pem last: Load treats root.pem as "the CA exists".
-	if err := writeKey(filepath.Join(dir, "root.key"), rootKey); err != nil {
+	if err := writeKey(f, "root.key", rootKey); err != nil {
 		return err
 	}
-	if err := writeKey(filepath.Join(dir, "intermediate.key"), interKey); err != nil {
+	if err := writeKey(f, "intermediate.key", interKey); err != nil {
 		return err
 	}
-	if err := writeFile(filepath.Join(dir, "intermediate.pem"), pemCert(interDER), 0o644); err != nil {
+	if err := f.Write("intermediate.pem", pemCert(interDER), false); err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(dir, "root.pem"), pemCert(rootDER), 0o644)
+	return f.Write("root.pem", pemCert(rootDER), false)
 }
 
 // Roots returns the trust anchor.
@@ -381,8 +441,8 @@ func pemCert(der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
-func readCert(path string) (*x509.Certificate, error) {
-	b, err := os.ReadFile(path)
+func readCert(f Files, path string) (*x509.Certificate, error) {
+	b, err := f.Read(path)
 	if err != nil {
 		return nil, err
 	}
@@ -393,16 +453,16 @@ func readCert(path string) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
-func writeKey(path string, k crypto.Signer) error {
+func writeKey(f Files, name string, k crypto.Signer) error {
 	der, err := x509.MarshalPKCS8PrivateKey(k)
 	if err != nil {
 		return err
 	}
-	return writeFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	return f.Write(name, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), true)
 }
 
-func readKey(path string) (crypto.Signer, error) {
-	b, err := os.ReadFile(path)
+func readKey(f Files, path string) (crypto.Signer, error) {
+	b, err := f.Read(path)
 	if err != nil {
 		return nil, err
 	}

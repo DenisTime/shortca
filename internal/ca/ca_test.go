@@ -213,15 +213,15 @@ func TestRotationCrashIsFinishedOnLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := c.Intermediate()
-	rootKey, _ := readKey(filepath.Join(dir, "root.key"))
+	rootKey, _ := readKey(Dir(dir), "root.key")
 	key, der, err := newIntermediate(c.Roots()[0], rootKey, now, now.AddDate(3, 0, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	keyDER, _ := x509.MarshalPKCS8PrivateKey(key)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	_ = writeFile(filepath.Join(dir, "intermediate-next.pem"), append(pemCert(der), keyPEM...), 0o600)
-	_ = writeFile(filepath.Join(dir, "intermediate.key"), keyPEM, 0o600) // the crash point
+	_ = Dir(dir).Write("intermediate-next.pem", append(pemCert(der), keyPEM...), true)
+	_ = Dir(dir).Write("intermediate.key", keyPEM, true) // the crash point
 	c2, err := Load(dir, now)
 	if err != nil {
 		t.Fatalf("Load after an interrupted rotation: %v", err)
