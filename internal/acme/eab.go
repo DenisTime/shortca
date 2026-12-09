@@ -31,7 +31,7 @@ func verifyEAB(binding, outerJWK json.RawMessage, newAccountURL string, keys map
 	switch {
 	case newHash == nil:
 		return "", fmt.Errorf("externalAccountBinding alg %q: want HS256, HS384 or HS512", h.Alg)
-	case h.Nonce != "" || len(h.JWK) > 0:
+	case jws.HasHeader("nonce") || jws.HasHeader("jwk"): // RFC 8555 §7.3.4: MUST NOT be present, whatever the value
 		return "", errors.New("externalAccountBinding must carry neither a nonce nor a jwk")
 	case h.URL != newAccountURL:
 		return "", fmt.Errorf("externalAccountBinding url %q is not the newAccount URL", h.URL)

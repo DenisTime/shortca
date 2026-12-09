@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,7 +101,9 @@ func mustChallengeID(t *testing.T, st Store, authzID string) string {
 }
 
 // Review Focus 2, across replicas on PostgreSQL: replica A died holding a
-// validation; once its lease expires, replica B claims and finishes it.
+// validation; once its lease expires, replica B claims and finishes it. A
+// then comes back from a pause, while B's check is still running, and tries
+// to finish with its old lease token: refused, so B's result stands.
 func TestReplicaTakesOverValidation(t *testing.T) {
 	url := pgtest.URL(t)
 	stA, err := pgstore.Open(context.Background(), url)
@@ -114,9 +118,20 @@ func TestReplicaTakesOverValidation(t *testing.T) {
 	defer stB.Close()
 	c, _ := ca.Load(t.TempDir(), time.Now())
 	id, ka := leasedWork(t, stA, "A", "t-A", time.Now().Add(time.Second)) // A died a moment ago
-	resp := &responder{answers: map[string]string{"tok-lease": ka}}
-	rs := httptest.NewServer(resp)
+	// B's check (the first request) waits until released; A's is answered at once.
+	bChecking, releaseB := make(chan struct{}), make(chan struct{})
+	var requests atomic.Int32
+	rs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			close(bChecking)
+			<-releaseB
+		}
+		_, _ = w.Write([]byte(ka))
+	}))
 	defer rs.Close()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseB) }) }
+	defer release()
 	b := New(c, stB, Options{BaseURL: "http://unused", HTTP01Address: rs.Listener.Addr().String(),
 		ReplicaID: "B", Lease: time.Second, ClaimEvery: 100 * time.Millisecond})
 	defer b.Close()
@@ -124,15 +139,18 @@ func TestReplicaTakesOverValidation(t *testing.T) {
 	if z, _ := stB.Authz(id); z.Status != store.StatusPending || z.Lease.Owner != "A" {
 		t.Fatalf("B must not touch A's work while A's lease is valid: %+v", z)
 	}
-	waitStatus(t, stB, id, store.StatusValid, 5*time.Second)
-
-	// A comes back from a pause (not dead after all) and tries to finish
-	// its validation with its old lease token: refused.
+	select {
+	case <-bChecking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("B never started the validation after A's lease expired")
+	}
 	a := New(c, stA, Options{BaseURL: "http://unused", HTTP01Address: rs.Listener.Addr().String(), ReplicaID: "A"})
 	defer a.Close()
 	z, _ := stA.Authz(id)
 	a.validate(id, z.Challenges[0].ID, "http-01", "lease.test", "tok-lease", "wrong-key-authorization", "t-A")
-	if z, _ := stA.Authz(id); z.Status != store.StatusValid || z.Challenges[0].Status != store.StatusValid {
-		t.Fatalf("A's late validation changed B's result: %+v", z)
+	if z, _ := stA.Authz(id); z.Status != store.StatusPending {
+		t.Fatalf("A's late validation wrote a result under B's lease: %+v", z)
 	}
+	release()
+	waitStatus(t, stB, id, store.StatusValid, 5*time.Second)
 }

@@ -31,6 +31,7 @@ import (
 // CA is a loaded root and intermediate. The intermediate is rotated (see
 // Rotate), so it is read under a lock.
 type CA struct {
+	rot      sync.Mutex // serialises Rotate and Reload in this process (a Dir's Lock does nothing)
 	files    Files
 	root     *x509.Certificate
 	mu       sync.RWMutex
@@ -51,9 +52,10 @@ func Load(dir string, now time.Time) (*CA, error) {
 // LoadFiles is Load on any Files. Creating the CA happens under the files'
 // lock, so replicas starting together on an empty database create one root.
 //
-// Lock order, everywhere: the files' lock first, then the CA's mutex, and
-// the mutex only for swapping in what was read: a slow database delays a
-// rotation, never an issuance.
+// Lock order, everywhere: the rotation mutex (this process), then the
+// files' lock (across replicas), then the CA's mutex, and that one only for
+// swapping in what was read: a slow database delays a rotation, never an
+// issuance.
 func LoadFiles(f Files, now time.Time) (*CA, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -139,6 +141,8 @@ func (c *CA) adopt(st state) error {
 // Reload picks up an intermediate another replica rotated in, finishing a
 // promotion a crash interrupted.
 func (c *CA) Reload() error {
+	c.rot.Lock()
+	defer c.rot.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	unlock, err := c.files.Lock(ctx)
@@ -181,6 +185,8 @@ func (c *CA) Rotate(now time.Time) (bool, error) {
 	if !isDue {
 		return false, nil
 	}
+	c.rot.Lock()
+	defer c.rot.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	unlock, err := c.files.Lock(ctx)

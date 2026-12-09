@@ -86,6 +86,9 @@ func TestEABRejections(t *testing.T) {
 		"duplicate signature":        dupSignature(binding("HS256", "team-a", newAcct, jwk, eabKey)),
 		"crit header":                bindingHeader(map[string]any{"alg": "HS256", "kid": "team-a", "url": newAcct, "crit": []string{"exp"}}, jwk, eabKey),
 		"uppercase ALG header":       bindingHeader(map[string]any{"ALG": "HS256", "kid": "team-a", "url": newAcct}, jwk, eabKey),
+		"empty nonce":                bindingHeader(map[string]any{"alg": "HS256", "kid": "team-a", "url": newAcct, "nonce": ""}, jwk, eabKey),
+		"null nonce":                 bindingHeader(map[string]any{"alg": "HS256", "kid": "team-a", "url": newAcct, "nonce": nil}, jwk, eabKey),
+		"null jwk":                   bindingHeader(map[string]any{"alg": "HS256", "kid": "team-a", "url": newAcct, "jwk": nil}, jwk, eabKey),
 	} {
 		body, _ := json.Marshal(map[string]any{"termsOfServiceAgreed": true, "externalAccountBinding": b})
 		code, m, _ := r.post(newAcct, r.nonce(), nil, body)

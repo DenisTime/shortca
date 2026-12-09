@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -289,13 +290,19 @@ func TestIssueNotBlockedByRotationWaitingForLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	csr := testCSR(t) // built here: t.Fatal belongs to the test goroutine
 	g.mu.Lock()
 	g.gate = make(chan struct{})
 	g.mu.Unlock()
-	go func() { _, _ = c.Rotate(c.Intermediate().NotAfter.Add(-300 * 24 * time.Hour)) }() // due: waits for the lock
+	rotating := make(chan struct{})
+	go func() {
+		defer close(rotating)
+		_, _ = c.Rotate(c.Intermediate().NotAfter.Add(-300 * 24 * time.Hour)) // due: waits for the lock
+	}()
+	defer func() { <-rotating }() // it writes into the temp dir: done before cleanup removes it
 	time.Sleep(100 * time.Millisecond)
 	done := make(chan error, 1)
-	go func() { _, err := c.Issue(testCSR(t), []string{"a.test"}, now, now.Add(time.Hour)); done <- err }()
+	go func() { _, err := c.Issue(csr, []string{"a.test"}, now, now.Add(time.Hour)); done <- err }()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -353,5 +360,30 @@ func TestReloadFinishesInterruptedPromotion(t *testing.T) {
 	}
 	if c.Intermediate().Equal(old) || len(c.Issuers()) != 2 {
 		t.Fatal("the staged intermediate must be in use, the old one kept")
+	}
+}
+
+// Final review minor: within one process (a directory's Lock does nothing),
+// two rotations at once still rotate once.
+func TestConcurrentRotateOnce(t *testing.T) {
+	c, err := Load(t.TempDir(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := c.Intermediate().NotAfter.Add(-300 * 24 * time.Hour)
+	var rotated atomic.Int32
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := c.Rotate(due); err == nil && ok {
+				rotated.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if rotated.Load() != 1 || len(c.Issuers()) != 2 {
+		t.Fatalf("%d rotations, %d issuers; want exactly 1 rotation and 2 issuers", rotated.Load(), len(c.Issuers()))
 	}
 }

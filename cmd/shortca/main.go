@@ -128,7 +128,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(errors.New("--cert-retention must be positive (pruning cannot be turned off; use a long retention)"))
 	}
 	if *dnsResolver != "" {
-		if _, _, err := net.SplitHostPort(*dnsResolver); err != nil {
+		if _, port, err := net.SplitHostPort(*dnsResolver); err != nil || port == "" {
 			return fail(fmt.Errorf("--dns-resolver %q: want host:port, such as 10.0.0.53:53", *dnsResolver))
 		}
 	}

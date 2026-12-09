@@ -89,8 +89,12 @@ print(json.dumps(cm))' | k apply -f - >/dev/null
     local pw url
     pw=$(head -c 24 /dev/urandom | base64 -w0 | tr '+/' '-_')
     url="postgres://shortca@postgres.shortca.svc:5432/shortca?sslmode=disable" # the password is PGPASSWORD
-    k -n shortca create secret generic shortca-db --from-literal=password="$pw" --from-literal=url="$url" --dry-run=client -o yaml | k apply -f - >/dev/null
-    k -n shortca create secret generic shortca-kek --from-literal=kek="$(head -c 32 /dev/urandom | base64 -w0)" --dry-run=client -o yaml | k apply -f - >/dev/null
+    # The password and the key-encryption key go in through stdin (printf is
+    # a shell builtin), never as an argument any process list would show.
+    printf %s "$pw" | k -n shortca create secret generic shortca-db --from-file=password=/dev/stdin --from-literal=url="$url" \
+      --dry-run=client -o yaml | k apply -f - >/dev/null
+    head -c 32 /dev/urandom | base64 -w0 | k -n shortca create secret generic shortca-kek --from-file=kek=/dev/stdin \
+      --dry-run=client -o yaml | k apply -f - >/dev/null
     k apply -f - <"$ROOT/hack/kind/postgres.yaml" >/dev/null
     k -n shortca rollout status statefulset/postgres --timeout=180s >/dev/null
     k apply -f - <"$ROOT/hack/kind/shortca-ha.yaml" >/dev/null

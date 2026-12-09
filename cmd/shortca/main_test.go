@@ -387,8 +387,11 @@ func TestDNSResolverFlag(t *testing.T) {
 	var stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--dns-resolver", "127.0.0.1"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--dns-resolver") {
-		t.Fatalf("exit %d, %q", code, stderr.String())
+	for _, bad := range []string{"127.0.0.1", "10.0.0.53:"} {
+		stderr.Reset()
+		if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--dns-resolver", bad}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--dns-resolver") {
+			t.Fatalf("--dns-resolver %q: exit %d, %q", bad, code, stderr.String())
+		}
 	}
 }
 

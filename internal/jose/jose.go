@@ -34,7 +34,8 @@ type Header struct {
 // Signed is a parsed, not yet verified, flattened JWS.
 type Signed struct {
 	Header    Header
-	Payload   []byte // decoded; empty for POST-as-GET
+	members   map[string]bool // the protected header's member names
+	Payload   []byte          // decoded; empty for POST-as-GET
 	protected string
 	payload   string
 	signature []byte
@@ -98,6 +99,10 @@ func stringMember(m map[string]json.RawMessage, name string) (string, error) {
 	return v, nil
 }
 
+// HasHeader reports whether the protected header has a member name,
+// whatever its value ("nonce": null included).
+func (s *Signed) HasHeader(name string) bool { return s.members[name] }
+
 // SigningInput is what the signature covers: protected "." payload.
 func (s *Signed) SigningInput() []byte { return []byte(s.protected + "." + s.payload) }
 
@@ -142,6 +147,10 @@ func ParseJWS(body []byte) (*Signed, error) {
 	h, err := strictObject(ph)
 	if err != nil {
 		return nil, fmt.Errorf("JWS protected header: %w", err)
+	}
+	s.members = map[string]bool{}
+	for name := range h {
+		s.members[name] = true
 	}
 	if _, ok := h["crit"]; ok {
 		return nil, errors.New(`JWS protected header: "crit" names extensions shortca does not implement (RFC 7515 §4.1.11)`)
