@@ -264,20 +264,25 @@ func TestPruneCerts(t *testing.T) {
 	legacy, _ := json.Marshal(map[string]any{"account": "acct", "pem": []byte("old")})
 	_ = os.WriteFile(filepath.Join(dir, "certs", "0a.json"), legacy, 0o600)
 
-	n, err := s.PruneCerts(t2.Add(time.Hour))
+	// The boundary: expiring in the same hour as the cutoff, but after it.
+	cut := t2.Add(time.Hour)
+	if err := s.PutCert("04", "acct", []byte("pem 04"), cut.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.PruneCerts(cut)
 	if err != nil || n != 2 {
 		t.Fatalf("pruned %d (%v), want 2", n, err)
 	}
-	for serial, want := range map[string]bool{"01": false, "02": false, "03": true, "0a": true} {
+	for serial, want := range map[string]bool{"01": false, "02": false, "03": true, "04": true, "0a": true} {
 		if _, ok := s.Cert(serial); ok != want {
 			t.Errorf("cert %s present = %v, want %v", serial, ok, want)
 		}
 	}
 	hours, _ := os.ReadDir(filepath.Join(dir, "certs", "by-expiry"))
-	if len(hours) != 1 {
-		t.Errorf("%d index hour directories left, want only the third's", len(hours))
+	if len(hours) != 2 {
+		t.Errorf("%d index hour directories left, want the third's and the boundary one", len(hours))
 	}
-	if n, _ := s.PruneCerts(t2.Add(time.Hour)); n != 0 {
+	if n, _ := s.PruneCerts(cut); n != 0 {
 		t.Errorf("a second prune deleted %d", n)
 	}
 }

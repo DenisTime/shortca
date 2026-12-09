@@ -525,3 +525,29 @@ func TestPrunedCertificateIs404(t *testing.T) {
 		t.Fatalf("download after pruning: %v, want 404", err)
 	}
 }
+
+// Final review, Important 1: the sweep prunes with the retention the right
+// way round: a live certificate survives it, and one past its retention
+// does not.
+func TestSweepPrunesOnlyPastRetention(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	o := e.authorize(c, "a.test")
+	ders, certURL, err := c.CreateOrderCert(context.Background(), o.FinalizeURL, csrFor(t, "a.test"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(ders[0])
+	e.acme.sweepOnce(time.Now())
+	if _, err := c.FetchCert(context.Background(), certURL, true); err != nil {
+		t.Fatalf("a live certificate must survive a sweep: %v", err)
+	}
+	e.acme.sweepOnce(leaf.NotAfter.Add(e.acme.o.CertRetention - time.Hour))
+	if _, err := c.FetchCert(context.Background(), certURL, true); err != nil {
+		t.Fatalf("a certificate inside its retention must survive a sweep: %v", err)
+	}
+	e.acme.sweepOnce(leaf.NotAfter.Add(e.acme.o.CertRetention + 2*time.Hour))
+	if _, err := c.FetchCert(context.Background(), certURL, true); err == nil {
+		t.Fatal("a certificate past its retention must be pruned")
+	}
+}

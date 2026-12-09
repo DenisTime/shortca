@@ -250,3 +250,79 @@ func TestTLSFlagsGoTogether(t *testing.T) {
 		t.Fatalf("--tls-cert alone: exit %d, %q", code, stderr.String())
 	}
 }
+
+// Final review, Important 2: a reload that fails is logged (once per change
+// of the files), and so is a successful one.
+func TestFileCertLogsReloads(t *testing.T) {
+	dir := t.TempDir()
+	cp, kp := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	writePair(t, cp, kp, "one.test")
+	now := time.Now()
+	var logs []string
+	fc := &fileCert{certPath: cp, keyPath: kp, now: func() time.Time { return now },
+		logf: func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }}
+	if _, err := fc.GetCertificate(nil); err != nil {
+		t.Fatal(err)
+	}
+	oldKey, _ := os.ReadFile(kp)
+	writePair(t, cp, kp, "two.test")
+	_ = os.WriteFile(kp, oldKey, 0o600) // the new certificate with the old key: a broken pair
+	for range 3 {
+		now = now.Add(31 * time.Second)
+		if c, _ := fc.GetCertificate(nil); servedCN(t, c) != "one.test" {
+			t.Fatal("a broken pair must keep the last good one serving")
+		}
+	}
+	broken := 0
+	for _, l := range logs {
+		if strings.Contains(l, "keeping") {
+			broken++
+		}
+	}
+	if broken != 1 {
+		t.Fatalf("want one log line for the broken pair, got %q", logs)
+	}
+	writePair(t, cp, kp, "three.test")
+	now = now.Add(31 * time.Second)
+	if c, _ := fc.GetCertificate(nil); servedCN(t, c) != "three.test" || !strings.Contains(logs[len(logs)-1], "reloaded") {
+		t.Fatalf("a good pair must load and be logged: %q", logs)
+	}
+}
+
+// Re-graded: the README claims shortca serves the --tls-cert/--tls-key pair.
+func TestServeWithTLSFiles(t *testing.T) {
+	dir := t.TempDir()
+	cp, kp := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	writePair(t, cp, kp, "managed.test")
+	port := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int)
+	go func() {
+		done <- run(ctx, []string{"serve", "--state", dir, "--listen", "127.0.0.1:" + port, "--tls-cert", cp, "--tls-key", kp}, io.Discard, io.Discard)
+	}()
+	var cn string
+	for range 100 {
+		conn, err := tls.Dial("tcp", "127.0.0.1:"+port, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // reading which certificate is served
+		if err == nil {
+			cn = conn.ConnectionState().PeerCertificates[0].Subject.CommonName
+			_ = conn.Close()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if cn != "managed.test" {
+		t.Fatalf("served %q, want the --tls-cert certificate", cn)
+	}
+}
+
+// Re-graded: a retention that is not positive is refused, not silently 30 days.
+func TestCertRetentionMustBePositive(t *testing.T) {
+	var stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second) // a regression would serve until cancelled
+	defer cancel()
+	if code := run(ctx, []string{"serve", "--state", t.TempDir(), "--listen", "127.0.0.1:" + freePort(t), "--cert-retention", "0"}, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "--cert-retention") {
+		t.Fatalf("exit %d, %q", code, stderr.String())
+	}
+}

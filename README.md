@@ -121,15 +121,17 @@ comparison, the issuance resume or the rotation recovery makes the suite fail.
 go install github.com/DenisTime/shortca/cmd/shortca@latest
 
 shortca root  --state ./state > root.pem       # the CA is created on first use; trust this root
-echo "team-a $(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')" > eab-keys
+(umask 077; echo "team-a $(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" > eab-keys)   # kid and HMAC key
 shortca serve --state ./state --tls-names ca.internal --lifetime 24h --require-eab --eab-keys eab-keys
 # ACME directory: https://ca.internal:14000/directory
 ```
 
 shortca serves HTTPS with a certificate from its own CA, renewed in place. To serve one managed elsewhere
 (cert-manager writing a Secret, say), pass `--tls-cert` and `--tls-key`: the files are re-read every 30
-seconds and reloaded when they change. Issued certificates are kept for `--cert-retention` (30 days) after
-they expire, then pruned.
+seconds and reloaded when they change; a pair that fails to load is logged and the last good one keeps
+serving. Issued certificates are kept for `--cert-retention` (30 days) after they expire, then pruned.
+Pruning cannot be turned off (use a long retention); certificates issued before the expiry index existed
+have no entry in it and are kept.
 
 With cert-manager:
 
@@ -162,6 +164,10 @@ targets may be private addresses. Anyone who can reach it can do the following, 
   carry the very key being registered, so a binding seen once cannot register anyone else's key. Without
   `--require-eab`, registration is open: capped at 10,000 accounts and 60 new accounts a minute, so put the
   CA behind a network policy.
+  - **What an EAB key allows:** one key (say, one per team) registers any number of accounts, and the
+    account cap and the per-minute limit are shared by all keys, so a team that registers in bulk can use up
+    registration for everyone. Removing a key from `--eab-keys` stops new registrations with it; accounts it
+    already bound keep working (each records its key ID).
 - **Make the validator GET `http://<name>/.well-known/acme-challenge/<random token>` on port 80**, for names
   they ordered. Redirects are followed at most 10 times, and only to http, port 80, a host name (not an IP
   literal) and the same challenge path with no query, so a redirect cannot aim the request at another

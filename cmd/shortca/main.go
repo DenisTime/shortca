@@ -113,6 +113,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *lifetime <= 0 || *maxLifetime < *lifetime {
 		return fail(errors.New("--lifetime must be positive and at most --max-lifetime"))
 	}
+	if *retention <= 0 {
+		return fail(errors.New("--cert-retention must be positive (pruning cannot be turned off; use a long retention)"))
+	}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return fail(errors.New("--tls-cert and --tls-key go together"))
 	}
@@ -146,7 +149,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	var getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	if *tlsCert != "" {
-		getCert = (&fileCert{certPath: *tlsCert, keyPath: *tlsKey, now: time.Now}).GetCertificate
+		getCert = (&fileCert{certPath: *tlsCert, keyPath: *tlsKey, now: time.Now,
+			logf: func(format string, args ...any) { logger.Warn(fmt.Sprintf(format, args...)) }}).GetCertificate
 	} else {
 		getCert = (&certRotator{ca: c, names: names, now: time.Now}).GetCertificate
 	}
@@ -279,10 +283,12 @@ func loadEABKeys(path string) (map[string][]byte, error) {
 type fileCert struct {
 	certPath, keyPath string
 	now               func() time.Time
+	logf              func(format string, args ...any)
 
 	mu       sync.Mutex
 	cur      *tls.Certificate
 	loaded   []byte // cert and key bytes of cur
+	failed   string // what the last failed reload read, so it is logged once
 	lastRead time.Time
 }
 
@@ -299,7 +305,7 @@ func (f *fileCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error
 	certPEM, err1 := os.ReadFile(f.certPath)
 	keyPEM, err2 := os.ReadFile(f.keyPath)
 	if err := errors.Join(err1, err2); err != nil {
-		return f.keep(err)
+		return f.keep("read:"+err.Error(), err)
 	}
 	both := append(append([]byte{}, certPEM...), keyPEM...)
 	if f.cur != nil && bytes.Equal(both, f.loaded) {
@@ -307,15 +313,32 @@ func (f *fileCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error
 	}
 	c, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return f.keep(err)
+		return f.keep(string(both), err)
 	}
-	f.cur, f.loaded = &c, both
+	if f.cur != nil {
+		f.log("reloaded the TLS certificate from %s", f.certPath)
+	}
+	f.cur, f.loaded, f.failed = &c, both, ""
 	return f.cur, nil
 }
 
-func (f *fileCert) keep(err error) (*tls.Certificate, error) {
-	if f.cur != nil {
-		return f.cur, nil
+// keep serves the last good pair after a failed load, logging the failure
+// once per change of what was read: a pair that silently stopped loading
+// would only show itself on the day the old certificate expires.
+func (f *fileCert) keep(read string, err error) (*tls.Certificate, error) {
+	if f.cur == nil {
+		return nil, fmt.Errorf("TLS certificate: %w", err)
 	}
-	return nil, fmt.Errorf("TLS certificate: %w", err)
+	if read != f.failed {
+		f.failed = read
+		f.log("reloading the TLS certificate from %s failed (%v); keeping the last good pair, which expires %s",
+			f.certPath, err, f.cur.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return f.cur, nil
+}
+
+func (f *fileCert) log(format string, args ...any) {
+	if f.logf != nil {
+		f.logf(format, args...)
+	}
 }

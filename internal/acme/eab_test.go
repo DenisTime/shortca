@@ -7,8 +7,10 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
+	"hash"
 	"net/http"
 	"testing"
 
@@ -26,12 +28,17 @@ func eabEnv(t *testing.T) *env {
 	return e
 }
 
-// binding builds an externalAccountBinding JWS (RFC 8555 §7.3.4).
+// binding builds an externalAccountBinding JWS (RFC 8555 §7.3.4), MACed
+// with the hash its alg names (SHA-256 for anything unknown).
 func binding(alg, kid, url string, jwk []byte, key []byte) json.RawMessage {
 	b64 := base64.RawURLEncoding
 	ph, _ := json.Marshal(map[string]string{"alg": alg, "kid": kid, "url": url})
 	p, pl := b64.EncodeToString(ph), b64.EncodeToString(jwk)
-	m := hmac.New(sha256.New, key)
+	newHash := map[string]func() hash.Hash{"HS384": sha512.New384, "HS512": sha512.New}[alg]
+	if newHash == nil {
+		newHash = sha256.New
+	}
+	m := hmac.New(newHash, key)
 	m.Write([]byte(p + "." + pl))
 	out, _ := json.Marshal(map[string]string{"protected": p, "payload": pl, "signature": b64.EncodeToString(m.Sum(nil))})
 	return out
@@ -106,5 +113,20 @@ func TestDirectoryAdvertisesEAB(t *testing.T) {
 	_ = resp.Body.Close()
 	if !d.Meta.ExternalAccountRequired {
 		t.Fatal("the directory must say externalAccountRequired")
+	}
+}
+
+// The README claims HS384 and HS512 as well as HS256.
+func TestEABAlgorithms(t *testing.T) {
+	e := eabEnv(t)
+	newAcct := e.srv.URL + "/acme/new-account"
+	for _, alg := range []string{"HS256", "HS384", "HS512"} {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		r := &raw{e: e, key: k}
+		jwk, _ := jose.MarshalJWK(k.Public())
+		body, _ := json.Marshal(map[string]any{"termsOfServiceAgreed": true, "externalAccountBinding": binding(alg, "team-a", newAcct, jwk, eabKey)})
+		if code, m, _ := r.post(newAcct, r.nonce(), nil, body); code != http.StatusCreated {
+			t.Errorf("%s: %d %v", alg, code, m)
+		}
 	}
 }

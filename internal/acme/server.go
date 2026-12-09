@@ -165,20 +165,26 @@ func (s *Server) sweep() {
 		case <-s.ctx.Done():
 			return
 		case <-t.C:
-			now := s.o.Now()
-			s.st.Sweep(now)
-			s.nonces.purge()
-			if n, err := s.st.PruneCerts(now.Add(-s.o.CertRetention)); err != nil {
-				s.o.Logger.Error("pruning certificates", "err", err)
-			} else if n > 0 {
-				s.o.Logger.Info("pruned expired certificates", "count", n)
-			}
-			if rotated, err := s.ca.Rotate(now); err != nil {
-				s.o.Logger.Error("intermediate rotation", "err", err)
-			} else if rotated {
-				s.o.Logger.Info("rotated the intermediate", "not_after", s.ca.Intermediate().NotAfter)
-			}
+			s.sweepOnce(s.o.Now())
 		}
+	}
+}
+
+// sweepOnce is the minute's housekeeping: expired orders and
+// authorizations, expired nonces, certificates past their retention, and
+// the intermediate's rotation when it is due.
+func (s *Server) sweepOnce(now time.Time) {
+	s.st.Sweep(now)
+	s.nonces.purge()
+	if n, err := s.st.PruneCerts(now.Add(-s.o.CertRetention)); err != nil {
+		s.o.Logger.Error("pruning certificates", "err", err)
+	} else if n > 0 {
+		s.o.Logger.Info("pruned expired certificates", "count", n)
+	}
+	if rotated, err := s.ca.Rotate(now); err != nil {
+		s.o.Logger.Error("intermediate rotation", "err", err)
+	} else if rotated {
+		s.o.Logger.Info("rotated the intermediate", "not_after", s.ca.Intermediate().NotAfter)
 	}
 }
 
