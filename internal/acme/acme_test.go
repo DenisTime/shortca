@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,12 +63,20 @@ func (r *responder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 type env struct {
-	t    *testing.T
-	srv  *httptest.Server
-	acme *Server
-	ca   *ca.CA
-	resp *responder
+	t     *testing.T
+	srv   *httptest.Server
+	acme  *Server
+	ca    *ca.CA
+	resp  *responder
+	clock *testClock
 }
+
+// testClock is the server's clock in tests: real time plus an offset a test
+// may move. Atomic, because the server's background loops read it too.
+type testClock struct{ off atomic.Int64 }
+
+func (c *testClock) Now() time.Time        { return time.Now().Add(time.Duration(c.off.Load())) }
+func (c *testClock) set(off time.Duration) { c.off.Store(int64(off)) }
 
 const lifetime = 6 * time.Hour
 
@@ -88,8 +97,9 @@ func newEnv(t *testing.T) *env {
 	e := &env{t: t, ca: c, resp: resp}
 	e.srv = httptest.NewUnstartedServer(nil)
 	e.srv.Start()
+	e.clock = &testClock{}
 	e.acme = New(c, st, Options{BaseURL: e.srv.URL, Lifetime: lifetime, MaxLifetime: 7 * 24 * time.Hour,
-		HTTP01Address: rs.Listener.Addr().String()})
+		HTTP01Address: rs.Listener.Addr().String(), Now: e.clock.Now})
 	e.srv.Config.Handler = e.acme
 	t.Cleanup(func() { e.srv.Close(); e.acme.Close() })
 	return e

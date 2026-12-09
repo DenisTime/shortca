@@ -266,14 +266,14 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 			Challenges: challenges,
 		})
 		if err != nil {
-			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+			return s.storeFailed(err)
 		}
 		authzIDs = append(authzIDs, z.ID)
 	}
 	o, err := s.st.NewOrder(store.Order{AccountID: req.account.ID, Status: store.StatusPending, Expires: expires,
 		Identifiers: names, NotBefore: p.NotBefore, NotAfter: p.NotAfter, AuthzIDs: authzIDs})
 	if err != nil {
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		return s.storeFailed(err)
 	}
 	w.Header().Set("Location", s.url(pathOrder+o.ID))
 	writeJSON(w, http.StatusCreated, s.orderJSON(o))
@@ -584,10 +584,21 @@ func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth, leaseTo
 		// The result counts only for the validation still in progress: the
 		// client may have deactivated the authorization meanwhile, and a
 		// late result must not bring it back.
-		if z.Status != store.StatusPending || z.Lease.Token != leaseToken {
-			return nil
+		if z.Lease.Token != leaseToken {
+			return nil // taken over: the new holder's result stands
 		}
 		z.Lease = store.Lease{}
+		if z.Status != store.StatusPending {
+			// Deactivated (or expired) while it was being validated: the
+			// result does not count, and the challenge must not stay
+			// "processing", or every lease period would validate it again.
+			for i := range z.Challenges {
+				if z.Challenges[i].ID == challID && z.Challenges[i].Status == store.StatusProcessing {
+					z.Challenges[i].Status, z.Challenges[i].Error = store.StatusInvalid, "the authorization is no longer pending"
+				}
+			}
+			return nil
+		}
 		for i := range z.Challenges {
 			if z.Challenges[i].ID != challID || z.Challenges[i].Status != store.StatusProcessing {
 				continue
@@ -648,7 +659,10 @@ func (s *Server) finalize(w http.ResponseWriter, r *http.Request, req *request) 
 		}
 		return s.storeFailed(err)
 	}
-	if pr := s.issue(o.ID, lease.Token); pr != nil {
+	// A 409 from issue means another replica took the issuance over (this
+	// one stalled past its lease): the order is or will be valid, so answer
+	// with it. A 4xx here would count as a failed order for cert-manager.
+	if pr := s.issue(o.ID, lease.Token); pr != nil && pr.Status != http.StatusConflict {
 		return pr
 	}
 	o, err = s.st.Order(o.ID)
@@ -719,7 +733,7 @@ func (s *Server) issue(orderID, token string) *problem {
 	}
 	if err := s.st.PutCert(serial, o.AccountID, pemChain.Bytes(), leaf.NotAfter); err != nil {
 		back()
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		return s.storeFailed(err)
 	}
 	if err := s.st.UpdateOrder(o.ID, func(o *store.Order) error {
 		if o.Status != store.StatusProcessing || o.Lease.Token != token {
@@ -798,8 +812,11 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, req *request) *p
 		}
 	}
 	already, err := s.st.MarkRevoked(serial)
+	if errors.Is(err, store.ErrNotFound) { // pruned meanwhile
+		return newProblem(http.StatusNotFound, "malformed", "unknown certificate")
+	}
 	if err != nil {
-		return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
+		return s.storeFailed(err)
 	}
 	if already {
 		return newProblem(http.StatusBadRequest, "alreadyRevoked", "certificate %s is already revoked", serial)

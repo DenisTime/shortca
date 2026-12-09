@@ -138,10 +138,10 @@ replicas:
 | **Crashes** | An order and a validation interrupted by a SIGKILL complete after the restart. So does an order a crash left between `processing` and `valid`; the test reproduces that on-disk state exactly. A crash in the middle of rotating the intermediate is finished at the next start. |
 | **Chaos (in-process)** | 4 clients, 12-second certificates, the CA process SIGKILLed every 2.5 s for 36 s: `CA killed 15 times; renewals per client: 5,5,5,5; expired certificates held: 0`, and nothing left `processing`. The clients renew on their own timer at 2/3 of the lifetime, the start of the ARI window. They do not poll ARI. |
 | **Store contract** | One suite runs against the file store and PostgreSQL: accounts, orders, authorizations, persistence across a restart, sweeping, pruning bounds, leases. Twenty racing transitions have exactly one winner (mutation: without the row lock, four). |
-| **Leases** | A validation whose lease is taken over while it runs does not write its result. On PostgreSQL, a replica finishes a dead replica's validation once its lease expires, and never touches it before (each mutation-checked). |
+| **Leases** | A validation whose lease is taken over while it runs does not write its result. On PostgreSQL, a replica finishes a dead replica's validation once its lease expires, and never touches it before. A replica paused inside an issuance is overtaken by another: its late write is refused, the order keeps the other replica's certificate, and its client still gets the order (200), not a 4xx that cert-manager would count as a failure. An authorization deactivated mid-validation is not validated again. Each mutation-checked. |
 | **CA in the database** | No row holds a private key in the clear, and a wrong key-encryption key is refused. Three replicas bootstrapping at once create one root (mutation: without the advisory lock, different roots). A rotation by one replica is adopted by another. |
 | **Database outage** | A 503 within the operation timeout, no database detail in the problem, and recovery without a restart. |
-| **HA chaos (in-process)** | 3 replica processes on one database behind a load balancer, a random one SIGKILLed every second for 36 s, 4 clients with 12-second certificates, 200 ms of HTTP-01 latency: `35 SIGKILLs; renewals per client: 4,4,4,4; expired certificates held: 0; requests served per replica: 81, 58, 69`, and nothing left unfinished (mutation: with lease claiming disabled, a certificate expires and validations stay stuck). |
+| **HA chaos (in-process)** | 3 replica processes on one database behind a load balancer, a random one SIGKILLed every second for 36 s, 4 clients with 12-second certificates, 200 ms of HTTP-01 latency: `35 SIGKILLs; renewals per client: 4,4,4,4; expired certificates held: 0; requests served per replica: 69, 65, 74`, and nothing left unfinished. Every other victim comes back under a new replica ID, as a new pod would, so other replicas must take its unfinished work over (mutation: if no replica takes another's expired lease, work stays unfinished). |
 | **Chaos (kind + cert-manager)** | The runs above, single and HA, both in CI. It asserts at least 3 renewals, no expired certificate, the same root, and a served chain that verifies against it. With `renewBefore: 58m`, the renewal count is the real signal. |
 
 Several of these were mutation-checked: disabling nonce reuse checks, URL binding, the HTTP-01 body
@@ -248,7 +248,9 @@ targets may be private addresses. Anyone who can reach it can do the following, 
 
 The root and intermediate keys are stored mode 0600 in the state directory, or, with `--database-url`, sealed
 with AES-256-GCM under the key-encryption key, each bound to its name. The root key stays online, because
-shortca rotates its own intermediate. Protect that volume, or the key-encryption key, like the CA it is.
+shortca rotates its own intermediate. Protect that volume like the CA it is. With a database, protect the
+key-encryption key *and* the database: the database never sees a private key in the clear, but write access
+to it is enough to mint certificates (an attacker could insert a valid authorization) without any key.
 
 ## Scope
 

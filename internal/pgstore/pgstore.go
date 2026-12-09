@@ -422,7 +422,7 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 	err := s.tx(func(c context.Context, tx pgx.Tx) error {
 		zs, os = nil, nil
 		const cond = "(lease_until <= $1 OR ($3 AND lease_owner = $2)) FOR UPDATE SKIP LOCKED"
-		rows, err := tx.Query(c, "SELECT data FROM authzs WHERE processing AND "+cond, now, owner, reclaimOwn)
+		rows, err := tx.Query(c, "SELECT data FROM authzs WHERE processing AND status = 'pending' AND "+cond, now, owner, reclaimOwn)
 		if err != nil {
 			return err
 		}

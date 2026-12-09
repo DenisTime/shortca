@@ -275,6 +275,12 @@ func processingWork(t *testing.T, st acme.Store, n int) {
 func leases(t *testing.T, open Opener) {
 	st, _ := open(t)
 	processingWork(t, st, 2)
+	// A challenge left "processing" on an authorization that is no longer
+	// pending is not work: validating it again could never count.
+	if _, err := st.NewAuthz(store.Authz{AccountID: "a", Identifier: "gone.test", Status: store.StatusDeactivated, Expires: now.Add(time.Hour),
+		Challenges: []store.Challenge{{Type: "http-01", Token: "t", Status: store.StatusProcessing}}}); err != nil {
+		t.Fatal(err)
+	}
 	const lease = 20 * time.Second
 	zs, os, err := st.ClaimWork("A", now, lease, false)
 	if err != nil || len(zs) != 2 || len(os) != 2 {

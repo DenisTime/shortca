@@ -32,11 +32,11 @@ func TestRevokeByAuthorizedAccount(t *testing.T) {
 	expired := e.client()
 	e.authorize(expired, "a.test")
 	e.authorize(expired, "b.test")
-	e.acme.o.Now = func() time.Time { return time.Now().Add(2 * time.Hour) } // past the authorizations' expiry
+	e.clock.set(2 * time.Hour) // past the authorizations' expiry
 	if err := expired.RevokeCert(ctx, nil, ders[0], xacme.CRLReasonUnspecified); err == nil || !strings.Contains(err.Error(), "unauthorized") {
 		t.Fatalf("expired authorizations: %v, want unauthorized", err)
 	}
-	e.acme.o.Now = time.Now
+	e.clock.set(0)
 
 	full := e.client()
 	e.authorize(full, "a.test", "b.test")

@@ -705,7 +705,7 @@ func (s *Store) ClaimWork(owner string, now time.Time, lease time.Duration, recl
 	var zs []Authz
 	var os []Order
 	for id, z := range s.authzs {
-		if !ValidatingNow(*z) || !Claimable(z.Lease, owner, now, reclaimOwn) {
+		if z.Status != StatusPending || !ValidatingNow(*z) || !Claimable(z.Lease, owner, now, reclaimOwn) {
 			continue
 		}
 		c := s.copyAuthz(z)

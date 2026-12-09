@@ -186,6 +186,13 @@ loop:
 			n.kill()
 			kills++
 			time.Sleep(300 * time.Millisecond)
+			if kills%2 == 0 {
+				// Every other victim comes back as a new pod would, under a
+				// new replica ID: its unfinished work must be taken over by
+				// the other replicas once its lease expires. The others come
+				// back under their old ID and take their work back at once.
+				n.env[len(n.env)-2] = fmt.Sprintf("SHORTCA_TEST_REPLICA=replica-%d-%d", k.Int64(), kills)
+			}
 			n.start()
 		}
 	}

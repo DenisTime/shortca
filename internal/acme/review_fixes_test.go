@@ -125,7 +125,7 @@ func TestExpiredOrderUnusableAndChallengePayload(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Errorf("a challenge POST with a non-JSON payload: status %d, want 400", code)
 	}
-	e.acme.o.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	e.clock.set(2 * time.Hour)
 	if code, _, _ := r.post(o.URI, r.nonce(), nil, nil); code != http.StatusNotFound {
 		t.Errorf("an expired order must be gone even before the sweep: status %d", code)
 	}
