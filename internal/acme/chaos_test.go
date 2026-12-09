@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	xacme "golang.org/x/crypto/acme"
 
 	"github.com/DenisTime/shortca/internal/ca"
+	"github.com/DenisTime/shortca/internal/pgstore"
 	"github.com/DenisTime/shortca/internal/pgtest"
 	"github.com/DenisTime/shortca/internal/store"
 )
@@ -44,6 +46,7 @@ type node struct {
 	log      *bytes.Buffer
 	root     []byte
 	restarts int
+	env      []string // extra environment: an HA replica's database, KEK, ID
 }
 
 // TestMain doubles as the CA process: the test binary re-executes itself
@@ -60,13 +63,33 @@ func runTestCA() {
 	dir, addr := os.Getenv("SHORTCA_TEST_DIR"), os.Getenv("SHORTCA_TEST_ADDR")
 	lifetime, _ := time.ParseDuration(os.Getenv("SHORTCA_TEST_LIFETIME"))
 	fail := func(err error) { fmt.Fprintln(os.Stderr, "test CA:", err); os.Exit(2) }
-	c, err := ca.Load(dir+"/ca", time.Now())
-	if err != nil {
-		fail(err)
-	}
-	st, err := store.Open(dir + "/store")
-	if err != nil {
-		fail(err)
+	var (
+		c      *ca.CA
+		st     Store
+		nonces Nonces
+		err    error
+	)
+	if url := os.Getenv("SHORTCA_TEST_DB"); url != "" { // a replica of an HA CA
+		pst, err := pgstore.Open(context.Background(), url)
+		if err != nil {
+			fail(err)
+		}
+		kek, _ := hex.DecodeString(os.Getenv("SHORTCA_TEST_KEK"))
+		files, err := pst.CAFiles(kek)
+		if err != nil {
+			fail(err)
+		}
+		if c, err = ca.LoadFiles(files, time.Now()); err != nil {
+			fail(err)
+		}
+		st, nonces = pst, pst.Nonces()
+	} else {
+		if c, err = ca.Load(dir+"/ca", time.Now()); err != nil {
+			fail(err)
+		}
+		if st, err = store.Open(dir + "/store"); err != nil {
+			fail(err)
+		}
 	}
 	var ln net.Listener
 	for range 100 { // the previous process's socket may take a moment to go
@@ -78,8 +101,13 @@ func runTestCA() {
 	if err != nil {
 		fail(err)
 	}
-	srv := New(c, st, Options{BaseURL: "http://" + addr, Lifetime: lifetime,
-		HTTP01Address: os.Getenv("SHORTCA_TEST_HTTP01")})
+	base := os.Getenv("SHORTCA_TEST_BASEURL")
+	if base == "" {
+		base = "http://" + addr
+	}
+	lease, _ := time.ParseDuration(os.Getenv("SHORTCA_TEST_LEASE"))
+	srv := New(c, st, Options{BaseURL: base, Lifetime: lifetime, HTTP01Address: os.Getenv("SHORTCA_TEST_HTTP01"),
+		Nonces: nonces, ReplicaID: os.Getenv("SHORTCA_TEST_REPLICA"), Lease: lease, ClaimEvery: lease / 10})
 	fail((&http.Server{Handler: srv}).Serve(ln))
 }
 
@@ -90,6 +118,7 @@ func (n *node) start() {
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
 	cmd.Env = append(os.Environ(), "SHORTCA_TEST_CA=1", "SHORTCA_TEST_DIR="+n.dir, "SHORTCA_TEST_ADDR="+n.addr,
 		"SHORTCA_TEST_LIFETIME="+n.o.Lifetime.String(), "SHORTCA_TEST_HTTP01="+n.o.HTTP01Address)
+	cmd.Env = append(cmd.Env, n.env...)
 	n.log = &bytes.Buffer{}
 	cmd.Stdout, cmd.Stderr = n.log, n.log
 	if err := cmd.Start(); err != nil {
@@ -98,7 +127,7 @@ func (n *node) start() {
 	n.cmd = cmd
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		resp, err := http.Get(n.o.BaseURL + "/directory")
+		resp, err := http.Get("http://" + n.addr + "/directory") // this replica, not a proxy in front
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -109,6 +138,9 @@ func (n *node) start() {
 			n.t.Fatalf("the CA process did not come up: %v\n%s", err, n.log)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if n.env != nil {
+		return // an HA replica: the CA is in the database (the HA test checks the root)
 	}
 	root, err := os.ReadFile(n.dir + "/ca/root.pem")
 	if err != nil {
