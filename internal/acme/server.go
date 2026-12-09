@@ -132,10 +132,10 @@ func (s *Server) resume() {
 			}
 			s.o.Logger.Info("resuming validation", "domain", z.Identifier)
 			s.wg.Add(1)
-			go func(zid, cid, domain, token string) {
+			go func(zid, cid, typ, domain, token string) {
 				defer s.wg.Done()
-				s.validate(zid, cid, domain, token, keyAuth)
-			}(z.ID, c.ID, z.Identifier, c.Token)
+				s.validate(zid, cid, typ, domain, token, keyAuth)
+			}(z.ID, c.ID, c.Type, z.Identifier, c.Token)
 		}
 	}
 	for _, o := range s.st.ProcessingOrders() {

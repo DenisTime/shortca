@@ -198,11 +198,10 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 			return newProblem(http.StatusBadRequest, "unsupportedIdentifier", "identifier type %q is not supported", id.Type)
 		}
 		v := strings.ToLower(id.Value)
-		if strings.HasPrefix(v, "*.") {
-			return newProblem(http.StatusBadRequest, "rejectedIdentifier", "wildcards need dns-01, which shortca does not offer: %q", id.Value)
-		}
-		if !validDNSName(v) {
-			return newProblem(http.StatusBadRequest, "rejectedIdentifier", "%q is not a valid DNS name", id.Value)
+		// A wildcard is "*." and a valid name of at least two labels: no
+		// "*.test", no wildcard in another position (RFC 8555 §7.1.3).
+		if !validDNSName(strings.TrimPrefix(v, "*.")) {
+			return newProblem(http.StatusBadRequest, "rejectedIdentifier", "%q is not a valid DNS name or wildcard", id.Value)
 		}
 		names = append(names, v)
 	}
@@ -220,9 +219,17 @@ func (s *Server) newOrder(w http.ResponseWriter, r *http.Request, req *request) 
 	expires := now.Add(pendingTTL)
 	var authzIDs []string
 	for _, n := range names {
+		base, wild := strings.CutPrefix(n, "*.")
+		chal := func(typ string) store.Challenge {
+			return store.Challenge{Type: typ, Token: store.NewID() + store.NewID(), Status: store.StatusPending}
+		}
+		challenges := []store.Challenge{chal("http-01"), chal("dns-01")}
+		if wild { // only a DNS record can prove control of a whole zone
+			challenges = []store.Challenge{chal("dns-01")}
+		}
 		z, err := s.st.NewAuthz(store.Authz{
-			AccountID: req.account.ID, Identifier: n, Status: store.StatusPending, Expires: expires,
-			Challenges: []store.Challenge{{Type: "http-01", Token: store.NewID() + store.NewID(), Status: store.StatusPending}},
+			AccountID: req.account.ID, Identifier: base, Wildcard: wild, Status: store.StatusPending, Expires: expires,
+			Challenges: challenges,
 		})
 		if err != nil {
 			return newProblem(http.StatusInternalServerError, "serverInternal", "%v", err)
@@ -408,10 +415,14 @@ func (s *Server) authz(w http.ResponseWriter, r *http.Request, req *request) *pr
 	for _, c := range z.Challenges {
 		chals = append(chals, s.challengeJSON(c))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	m := map[string]any{
 		"identifier": map[string]string{"type": "dns", "value": z.Identifier},
 		"status":     z.Status, "expires": z.Expires.UTC().Format(time.RFC3339), "challenges": chals,
-	})
+	}
+	if z.Wildcard {
+		m["wildcard"] = true
+	}
+	writeJSON(w, http.StatusOK, m)
 	return nil
 }
 
@@ -428,6 +439,13 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 			return newProblem(http.StatusBadRequest, "malformed", "a challenge response must be a JSON object, such as {}")
 		}
 		_ = s.st.UpdateAuthz(z.ID, func(a *store.Authz) error {
+			// One validation per authorization at a time: the first result
+			// decides it, and a second challenge stays pending meanwhile.
+			for _, c := range a.Challenges {
+				if c.Status == store.StatusProcessing {
+					return nil
+				}
+			}
 			for i := range a.Challenges {
 				if a.Challenges[i].ID == id && a.Challenges[i].Status == store.StatusPending && a.Status == store.StatusPending {
 					a.Challenges[i].Status = store.StatusProcessing
@@ -452,7 +470,7 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.validate(z.ID, id, z.Identifier, c.Token, keyAuth)
+			s.validate(z.ID, id, c.Type, z.Identifier, c.Token, keyAuth)
 		}()
 	}
 	w.Header().Add("Link", "<"+s.url(pathAuthz+z.ID)+">;rel=\"up\"")
@@ -460,14 +478,20 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request, req *request)
 	return nil
 }
 
-func (s *Server) validate(authzID, challID, domain, token, keyAuth string) {
+func (s *Server) validate(authzID, challID, typ, domain, token, keyAuth string) {
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	case <-s.ctx.Done():
 		return // stopping: the challenge stays "processing" and is resumed
 	}
-	err := s.http01(s.ctx, domain, token, keyAuth)
+	var err error
+	switch typ {
+	case "dns-01":
+		err = s.dns01(s.ctx, domain, keyAuth)
+	default:
+		err = s.http01(s.ctx, domain, token, keyAuth)
+	}
 	if s.ctx.Err() != nil {
 		// The server is stopping: this is not a failed validation. Leave
 		// the challenge "processing"; the next start resumes it.

@@ -286,3 +286,17 @@ func TestPruneCerts(t *testing.T) {
 		t.Errorf("a second prune deleted %d", n)
 	}
 }
+
+// A wildcard authorization covers "*.<name>", not "<name>": the two are
+// different identifiers (revocation by authorization relies on this).
+func TestValidAuthzNamesWildcard(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	for _, w := range []bool{true, false} {
+		z, _ := s.NewAuthz(Authz{AccountID: "a", Identifier: "w.test", Wildcard: w, Status: StatusValid, Expires: now.Add(time.Hour)})
+		_ = z
+	}
+	got := s.ValidAuthzNames("a", now)
+	if !got["*.w.test"] || !got["w.test"] || len(got) != 2 {
+		t.Fatalf("names = %v", got)
+	}
+}

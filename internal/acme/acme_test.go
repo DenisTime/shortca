@@ -314,8 +314,8 @@ func TestJWSRejections(t *testing.T) {
 	_, m, _ = r.post(fin, r.nonce(), nil, []byte(`{"csr":"`+csr+`"}`))
 	wantProblem(t, m, "orderNotReady")
 
-	// Wildcards cannot be proven with http-01.
-	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"*.a.test"}]}`))
+	// A wildcard directly over a single label is refused.
+	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"dns","value":"*.test"}]}`))
 	wantProblem(t, m, "rejectedIdentifier")
 	_, m, _ = r.post(e.srv.URL+"/acme/new-order", r.nonce(), nil, []byte(`{"identifiers":[{"type":"ip","value":"10.0.0.1"}]}`))
 	wantProblem(t, m, "unsupportedIdentifier")

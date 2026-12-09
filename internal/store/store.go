@@ -65,6 +65,7 @@ type Authz struct {
 	ID         string
 	AccountID  string
 	Identifier string
+	Wildcard   bool // the order asked for "*.<Identifier>" (RFC 8555 §7.1.3)
 	Status     string
 	Expires    time.Time
 	Challenges []Challenge
@@ -395,15 +396,19 @@ func (s *Store) NewAuthz(z Authz) (Authz, error) {
 	return s.copyAuthz(&z), nil
 }
 
-// ValidAuthzNames returns the identifiers an account holds valid,
-// unexpired authorizations for.
+// ValidAuthzNames returns the names an account holds valid, unexpired
+// authorizations for; a wildcard authorization appears as "*.<name>".
 func (s *Store) ValidAuthzNames(accountID string, now time.Time) map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := map[string]bool{}
 	for _, z := range s.authzs {
 		if z.AccountID == accountID && z.Status == StatusValid && now.Before(z.Expires) {
-			names[z.Identifier] = true
+			if z.Wildcard {
+				names["*."+z.Identifier] = true // covers the wildcard, not the base name
+			} else {
+				names[z.Identifier] = true
+			}
 		}
 	}
 	return names
